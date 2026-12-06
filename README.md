@@ -1,0 +1,37 @@
+# Proofline
+
+**Deterministic verification for machine-written safety-critical C.** Two tools on one symbolic core (Z3):
+
+1. **MC/DC closure.** Generates a minimal test suite that reaches Modified Condition/Decision Coverage (the DO-178C
+   DAL A structural-coverage objective). For every condition it cannot cover, it *proves why* (invariant, infeasible
+   coupling, unreachable). Then it checks itself: every vector is compiled and run under clang's own MC/DC
+   instrumentation (`-fcoverage-mcdc`), and each gap the independent oracle reports must be explained by a proof.
+2. **Equivalence proofs.** Given an original function and an AI-refactored or translated one, proves they return the
+   same value for every input, or gives a counterexample that is confirmed by compiling and running both natively.
+
+## Quick start
+```
+pip install z3-solver pycparser pytest      # plus clang >= 18 (and libclang-rt-18-dev on Debian/Ubuntu)
+python3 -m mcdc.cli examples/flight_logic.c --md out.md
+python3 -m mcdc.equiv examples/flight_logic.c:gear_warning examples/equiv/variants.c:gear_warning__bug_boundary
+python3 -m pytest -q tests
+```
+
+## Results so far (reproducible with the commands above)
+- `examples/flight_logic.c`: 32 generated tests reach 26/28 clang MC/DC pairs; both remaining gaps proven (one is a real
+  dead condition). 2,500 random tests reach 28.6%.
+- Equivalence benchmark (`python3 -m mcdc.equiv_bench examples/flight_logic.c examples/equiv/variants.c`):
+  6/6 seeded regressions found and natively confirmed vs 3/6 for 10,000 random differential tests; 4/4 correct
+  refactors proved equivalent. The pairs were written by us, so treat this as a demo, not an external benchmark.
+
+## Honest limits (v0.1)
+Scalar C subset: int/unsigned/short/char/bool/stdint params and locals, arithmetic and bitwise ops, if/else, ternary,
+bounded loops, early return. **Not yet:** pointers, structs, arrays, globals, floats, 64-bit `long`, switch, C++.
+On NASA OSAL this means only 1.5% of functions are analyzable today; pointer/struct support is the next milestone.
+Loop proofs beyond the unroll bound are labelled `equivalent-bounded`, never `equivalent`.
+Not a qualified tool (DO-330); outputs are review inputs, not certification credit.
+
+## Wanted
+Real safety-critical C that breaks it, and teams verifying AI-generated or AI-translated code. Open an issue or write to proofline@agentmail.to.
+
+License: Apache-2.0.
