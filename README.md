@@ -1,5 +1,7 @@
 # Proofline
 
+[![tests](https://github.com/proofline-verify/proofline/actions/workflows/tests.yml/badge.svg)](https://github.com/proofline-verify/proofline/actions/workflows/tests.yml) ![license](https://img.shields.io/badge/license-Apache--2.0-blue)
+
 **Deterministic verification for machine-written safety-critical C.** Two tools on one symbolic core (Z3):
 
 1. **MC/DC closure.** Generates a minimal test suite that reaches Modified Condition/Decision Coverage (the DO-178C
@@ -8,6 +10,16 @@
    instrumentation (`-fcoverage-mcdc`), and each gap the independent oracle reports must be explained by a proof.
 2. **Equivalence proofs.** Given an original function and an AI-refactored or translated one, proves they return the
    same value for every input, or gives a counterexample that is confirmed by compiling and running both natively.
+
+## 30-second example
+An AI "refactor" changed `alt_ft < 750` to `alt_ft <= 750` in a landing-gear warning. Tests passed. Proofline:
+```
+$ python3 -m mcdc.equiv examples/flight_logic.c:gear_warning examples/equiv/variants.c:gear_warning__bug_boundary
+"verdict": "different",
+"counterexample": {"gear_down": 0, "alt_ft": 750, "ias_kt": 169, "throttle_idle": -1, "inhibit": 0},
+"old_value": 0, "new_value": 1, "native_confirmed": true
+```
+The counterexample is not a solver guess: both versions were compiled and run on it, and they disagree.
 
 ## Quick start
 ```
