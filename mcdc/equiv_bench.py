@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import time
 
+from . import sandbox
 from .equiv import check
 from .harness import random_vectors
 from .symexec import parse_c, FuncModel
@@ -33,7 +34,7 @@ def _random_detects(orig, oname, var, vname, params, ret_type, n, seed=1):
         open(mc, "w").write(f"#include <stdint.h>\n#include <stdio.h>\ntypedef int bool;\n{ret_type} pl_fn_a({proto});\n{ret_type} pl_fn_b({proto});\nint main(void){{\n{body}\n  printf(\"0\\n\"); return 0;\n}}\n")
         exe = os.path.join(td, "x")
         subprocess.run(["clang", "-O0", "-w", mc, *objs, "-o", exe], check=True, capture_output=True)
-        return subprocess.run([exe], capture_output=True, text=True, check=True).stdout.strip() == "1"
+        return sandbox.run([exe], capture_output=True, text=True, check=True, timeout=30).stdout.strip() == "1"
 
 
 def run(orig: str, variants: str, n_random: int = 10000):

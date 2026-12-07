@@ -18,7 +18,14 @@ import sys
 import tempfile
 from dataclasses import asdict
 
+import shutil
+
 from .equiv import check
+
+# One vocabulary for both engines. Never stronger than what was shown.
+VERDICT = {"equivalent": "proven", "equivalent-bounded": "bounded", "different": "different", "unknown": "inconclusive",
+           "unsupported": "unsupported", "proven": "proven", "bounded": "bounded", "inconclusive": "inconclusive",
+           "skipped": "skipped"}
 
 CLANG = os.environ.get("CLANG", "clang")
 
@@ -60,7 +67,7 @@ def _functions(text):
     return out
 
 
-def run(repo, base, head, paths=None, includes=(), defines=(), unroll=8):
+def run(repo, base, head, paths=None, includes=(), defines=(), unroll=8, cbmc_timeout=120):
     try:  # compare against the merge base, so changes that landed on the base branch meanwhile are not attributed
         base = _git(repo, "merge-base", base, head).strip() or base
     except subprocess.CalledProcessError:
@@ -95,33 +102,53 @@ def run(repo, base, head, paths=None, includes=(), defines=(), unroll=8):
                     continue
                 try:
                     r = check(po, name, pn, name, unroll=unroll)
-                    rows.append({"file": f, "function": name, **{k: v for k, v in asdict(r).items() if k not in ("old", "new")}})
+                    row = {"file": f, "function": name, "engine": "proofline",
+                           **{k: v for k, v in asdict(r).items() if k not in ("old", "new")}}
+                    if r.counterexample:
+                        row["counterexample"] = ", ".join(f"{k}={v}" for k, v in r.counterexample.items())
+                        row["note"] = f"old returns {r.old_value}, new returns {r.new_value}"
                 except Exception as e:  # noqa: BLE001 - one bad function must not hide the others
-                    rows.append({"file": f, "function": name, "verdict": "unknown", "note": f"internal error: {str(e)[:120]}"})
+                    row = {"file": f, "function": name, "engine": "proofline", "verdict": "unknown",
+                           "note": f"internal error: {str(e)[:120]}"}
+                if row["verdict"] in ("unsupported", "unknown") and shutil.which("cbmc"):
+                    from .cbmc_equiv import check as cbmc_check  # hybrid: CBMC reasoning for C our engine does not model
+                    c = cbmc_check(po, pn, name, unwind=unroll, timeout=cbmc_timeout)
+                    if c.verdict != "unsupported" or row["verdict"] == "unsupported":
+                        row = {"file": f, "function": name, "engine": "cbmc", "verdict": c.verdict, "note": c.note,
+                               "counterexample": c.counterexample, "assumptions": c.assumptions}
+                row["verdict"] = VERDICT.get(row["verdict"], row["verdict"])
+                rows.append(row)
     return rows
 
 
-ICON = {"equivalent": "✅", "equivalent-bounded": "✅", "different": "❌", "unknown": "❔", "unsupported": "➖", "skipped": "➖"}
+ICON = {"proven": "✅", "bounded": "☑️", "different": "❌", "inconclusive": "❔", "unsupported": "➖", "skipped": "➖"}
 
 
 def to_md(rows, base, head):
     diff = [r for r in rows if r["verdict"] == "different"]
-    proved = [r for r in rows if r["verdict"].startswith("equivalent")]
+    cnt = {v: sum(r["verdict"] == v for r in rows) for v in ICON}
     out = ["## Proofline equivalence check", "",
-           f"`{base[:12]}` → `{head[:12]}`: {len(rows)} changed function(s); **{len(proved)} proved equivalent**, "
-           f"**{len(diff)} behaviour change(s) confirmed by native execution**.", ""]
+           f"`{base[:12]}` → `{head[:12]}`: {len(rows)} changed function(s): **{cnt['proven']} proven equivalent**, "
+           f"{cnt['bounded']} equivalent within bounds, **{len(diff)} behaviour change(s) confirmed by native execution**, "
+           f"{cnt['inconclusive']} inconclusive, {cnt['unsupported'] + cnt['skipped']} not checked.", ""]
     if not rows:
         out.append("No changed C function definitions.")
     else:
-        out += ["| | File | Function | Verdict | Input where old and new differ (old → new) / note |", "|---|---|---|---|---|"]
+        out += ["| | File | Function | Verdict | Counterexample / bounds / note |", "|---|---|---|---|---|"]
         for r in rows:
-            cex = ", ".join(f"{k}={v}" for k, v in (r.get("counterexample") or {}).items())
-            detail = f"`{cex}`: old returns {r['old_value']}, new returns {r['new_value']}" if cex and r["verdict"] == "different" \
-                else (r.get("note") or "")
+            cex = r.get("counterexample")
+            if r["verdict"] == "different" and cex:
+                detail = f"`{cex}`: {r.get('note') or ''}"
+            elif r["verdict"] == "bounded":
+                detail = "; ".join(r.get("assumptions") or ["within the loop unroll bound"])
+            else:
+                detail = r.get("note") or ""
+            detail = detail.replace("|", "\\|")
             out.append(f"| {ICON.get(r['verdict'], '')} | {r['file']} | `{r['function']}` | {r['verdict']} | {detail} |")
-    out += ["", "<sub>equivalent = return value identical for every input (bounded: within the loop unroll bound). "
-            "different = solver counterexample, confirmed by compiling and running both versions. "
-            "A change can be intended; review the input above. "
+    out += ["", "<sub>proven = same outputs (return value, pointed-to memory, globals) for every input. "
+            "bounded = same outputs within the stated bounds only. different = solver counterexample, confirmed by "
+            "compiling and running both versions. inconclusive = no proof and no confirmed counterexample. "
+            "unsupported = not analysed. Not a certification artefact. A change can be intended; review the input above. "
             "[Proofline](https://github.com/proofline-verify/proofline)</sub>"]
     return "\n".join(out) + "\n"
 

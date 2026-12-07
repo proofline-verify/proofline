@@ -30,10 +30,33 @@ jobs:
           paths: "src/**.c"          # optional
           cflags: "-I include"       # optional: headers/macros needed to parse your code
 ```
-Locally: `python3 -m mcdc.diffcheck --base origin/main --head HEAD`. Functions outside the supported subset (calls,
-arrays, strings, floats; see limits below) are listed as `unsupported`, never silently passed.
+Locally: `python3 -m mcdc.diffcheck --base origin/main --head HEAD`.
+
+**Two engines.** Scalar code is decided by Proofline's own Z3 engine. Functions it does not model (arrays, pointers
+to buffers or structs, globals, calls to other functions in the file, 64-bit and floating-point types) go to
+[CBMC](https://github.com/diffblue/cbmc), a mature bounded model checker. Proofline writes the harness for you from the
+diff, compares the return value, the memory behind pointer parameters and the file's globals, and replays every
+counterexample natively before reporting it.
+
+**Every result is one of five verdicts, and is never stated stronger than what was shown:**
+
+| Verdict | Meaning |
+|---|---|
+| `proven` | same outputs for every input; no bound involved |
+| `bounded` | same outputs within stated bounds only (loop unwind depth, pointer inputs as buffers of 4 elements); the bounds are listed |
+| `different` | a counterexample that was confirmed by compiling and running both versions |
+| `inconclusive` | no proof and no confirmed counterexample (timeout, or a solver counterexample that did not reproduce natively) |
+| `unsupported` | not analysed, with the reason |
+
+Inputs on which the *original* has undefined behaviour (NULL or out-of-bounds access, division by zero) are excluded.
+If the *rewrite* introduces such behaviour on an input the original handles, that is reported as `different`.
 Nightly, the [scoreboard workflow](../../actions/workflows/scoreboard.yml) runs the engine over all 467 functions of
 NASA OSAL and publishes how many it can verify.
+
+**Security.** The check compiles and runs code from the pull request. Binaries run with CPU, memory, file-size and
+open-file limits, a stripped environment (no tokens), a private temporary directory, and no network where the kernel
+allows a network namespace. Use it on `pull_request` (fork PRs get a read-only token and no secrets). **Never use it
+with `pull_request_target`.**
 
 ## 30-second example
 An AI "refactor" changed `alt_ft < 750` to `alt_ft <= 750` in a landing-gear warning. Tests passed. Proofline:
@@ -61,7 +84,11 @@ python3 -m pytest -q tests
   refactors proved equivalent. The pairs were written by us, so treat this as a demo, not an external benchmark.
 
 ## Honest limits (v0.1)
-C subset: int/unsigned/short/char/bool/stdint/enum params and locals, arithmetic and bitwise ops, if/else, ternary,
+Equivalence: the CBMC path handles much more C than the list below, but proofs over pointer inputs and loops are
+`bounded`. CBMC semantics apply: signed overflow wraps, and functions without a body in the analysed sources make a
+result `unsupported`. Only functions with the same signature in both versions are compared.
+
+MC/DC engine C subset: int/unsigned/short/char/bool/stdint/enum params and locals, arithmetic and bitwise ops, if/else, ternary,
 bounded loops, early return, and pointer-to-struct / pointer-to-scalar params (NULL-or-valid objects; generated vectors
 never dereference NULL; distinct pointer params assumed not to alias). **Not yet:** char/void pointers, arrays, unions,
 globals, floats, 64-bit `long`, switch, C++. Calls to external functions get controllable stubs (the k-th call returns

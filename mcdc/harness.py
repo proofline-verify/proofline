@@ -9,6 +9,8 @@ import re
 import subprocess
 import tempfile
 
+from . import sandbox
+
 CLANG = os.environ.get("CLANG", "clang")
 PROFDATA = os.environ.get("LLVM_PROFDATA", "llvm-profdata")
 COV = os.environ.get("LLVM_COV", "llvm-cov")
@@ -43,8 +45,7 @@ def measure(src_path: str, calls: list[tuple], link_unresolved: bool = False,
                        + (["-no-pie", "-Wl,--unresolved-symbols=ignore-all"] if link_unresolved else []),
                        check=True, capture_output=True, text=True)
         raw = os.path.join(td, "p.profraw")
-        run = subprocess.run([exe], env={**os.environ, "LLVM_PROFILE_FILE": raw}, capture_output=True, text=True, check=True,
-                             timeout=run_timeout)
+        run = sandbox.run([exe], env={"LLVM_PROFILE_FILE": raw}, capture_output=True, text=True, check=True, timeout=run_timeout)
         prof = os.path.join(td, "p.profdata")
         subprocess.run([PROFDATA, "merge", raw, "-o", prof], check=True, capture_output=True)
         show = subprocess.run([COV, "show", exe, f"-instr-profile={prof}", "--show-mcdc", "--sources", os.path.abspath(src_path)],

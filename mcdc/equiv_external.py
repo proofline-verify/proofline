@@ -39,6 +39,7 @@ import time
 from pycparser import c_ast, c_parser
 from pycparser.c_generator import CGenerator
 
+from . import sandbox
 from .symexec import PRELUDE, TYPE_INFO
 
 CLANG = os.environ.get("CLANG", "clang")
@@ -283,7 +284,7 @@ def run_test(bench_root, rel_path, replaced_text, lib, timeout=20):
         if subprocess.run([TEST_CC, "-O0", "-w", *ofiles, lib, "-lm", "-o", exe], capture_output=True).returncode != 0:
             return "build-fail"
         try:
-            r = subprocess.run([exe], cwd=td, capture_output=True, timeout=timeout)
+            r = sandbox.run([exe], cwd=td, capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             return "fail"
         return "pass" if r.stdout == open(ref, "rb").read() else "fail"

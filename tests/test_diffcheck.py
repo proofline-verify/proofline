@@ -48,10 +48,10 @@ def test_diffcheck_end_to_end():
         _git(d, "commit", "-qam", "ai refactor")
         rows = run(d, "HEAD~1", "HEAD")
     v = {r["function"]: r for r in rows}
-    assert v["clamp"]["verdict"] == "equivalent"                       # static helper, restructured
+    assert v["clamp"]["verdict"] == "proven"                       # static helper, restructured
     assert v["gear_warning"]["verdict"] == "different" and v["gear_warning"]["native_confirmed"]
-    assert v["gear_warning"]["counterexample"]["alt_ft"] == 750        # boundary slip through a macro
+    assert "alt_ft=750" in v["gear_warning"]["counterexample"]       # boundary slip through a macro
     assert v["avg"]["verdict"] == "different" and v["avg"]["native_confirmed"]
     assert v["added"]["verdict"] == "skipped" and "unchanged" not in v
     md = to_md(rows, "a" * 40, "b" * 40)
-    assert "2 behaviour change(s)" in md and "1 proved equivalent" in md
+    assert "2 behaviour change(s)" in md and "1 proven equivalent" in md

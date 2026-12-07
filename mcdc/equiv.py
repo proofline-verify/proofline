@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass
 
 import z3
 
+from . import sandbox
 from .symexec import CTypes, FuncModel, Unsupported, collect_typedefs, parse_c_types
 
 CLANG = os.environ.get("CLANG", "clang")
@@ -150,7 +151,7 @@ def _native(old_path, old_name, new_path, new_name, fa, cex):
         try:
             subprocess.run([CLANG, "-O0", "-w", "-no-pie", mc, *objs, "-Wl,--unresolved-symbols=ignore-all", "-o", exe],
                            check=True, capture_output=True)
-            out = subprocess.run([exe], capture_output=True, text=True, timeout=10, check=True).stdout.split()
+            out = sandbox.run([exe], capture_output=True, text=True, timeout=10, check=True).stdout.split()
             return True, int(out[0]), int(out[1])
         except Exception:
             return False, None, None
