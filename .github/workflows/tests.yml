@@ -7,7 +7,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
-      - run: sudo apt-get update -q && sudo apt-get install -y -q clang-18 llvm-18 libclang-rt-18-dev
+      - run: sudo apt-get update -q && sudo apt-get install -y -q clang-18 llvm-18 libclang-rt-18-dev cbmc
       - run: sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang && sudo ln -sf /usr/bin/llvm-cov-18 /usr/local/bin/llvm-cov && sudo ln -sf /usr/bin/llvm-profdata-18 /usr/local/bin/llvm-profdata
       - run: pip install z3-solver pycparser pytest
       - run: python -m pytest -q tests
