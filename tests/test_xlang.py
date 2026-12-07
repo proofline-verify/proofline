@@ -28,3 +28,16 @@ def test_translation_pitfalls():
     assert v["popcnt"].verdict == "bounded"           # C loop vs count_ones: loop unrolled, so bounded only
     assert v["wrap_idx"].verdict == "different" and v["wrap_idx"].c_value != v["wrap_idx"].rust_value  # % vs rem_euclid
     assert v["shr"].verdict == "different"            # logical (C, via unsigned) vs arithmetic (Rust i32) shift
+
+
+def test_tractor_public_functions():
+    """Public DARPA TRACTOR test-corpus functions (MIT licence, headers kept) vs one-shot agent-written Rust translations."""
+    c = lambda n: os.path.join(HERE, n)  # noqa: E731
+    assert xlang.check(c("tractor_rev16.c"), c("tractor_rev16.rs"), "rev16").verdict == "proven"
+    ok = xlang.check(c("tractor_div_euclid.c"), c("tractor_div_euclid.rs"), "div_euclid")
+    # 32-bit division defeats the solver within the time limit: no proof, only stated native evidence
+    assert ok.verdict in ("proven", "inconclusive")
+    if ok.verdict == "inconclusive":
+        assert "evidence, not proof" in ok.note
+    bad = xlang.check(c("tractor_div_euclid.c"), c("tractor_div_euclid_trunc.rs"), "div_euclid")
+    assert bad.verdict == "different" and bad.c_value != bad.rust_value
