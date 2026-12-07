@@ -47,3 +47,30 @@ def test_verdicts():
         assert v["bump"].verdict == "different" and "k=7" in v["bump"].counterexample   # global state
         assert v["half"].verdict == "different"             # / 2 vs >> 1 on negative odd values
         assert v["get"].verdict == "different" and "crash" in v["get"].note   # rewrite drops the NULL check
+
+
+CLAMP_OLD = r"""
+int clamp(short *s, int count, short lo, short hi) {
+  int changed = 0;
+  if (s == 0 || count <= 0) return 0;
+  if (count > 4) count = 4;
+  for (int i = 0; i < count; i++) { if (s[i] < lo) { s[i] = lo; changed++; } else if (s[i] > hi) { s[i] = hi; changed++; } }
+  return changed;
+}
+"""
+CLAMP_NEW = CLAMP_OLD.replace("s[i] > hi", "s[i] >= hi")
+
+
+def test_no_vacuous_bounded_verdict():
+    """Regression: the unwind bound used to cut the harness's own memcpy loops, making every path unreachable and
+    a real difference look 'bounded' equivalent. Library loops now have their own bound, and a reachability label
+    turns a vacuous result into 'inconclusive'."""
+    with tempfile.TemporaryDirectory() as td:
+        o, n = os.path.join(td, "o.c"), os.path.join(td, "n.c")
+        open(o, "w").write(CLAMP_OLD)
+        open(n, "w").write(CLAMP_NEW)
+        r = check(o, n, "clamp", timeout=60)
+        assert r.verdict == "different" and "s={" in r.counterexample
+        assert check(o, o, "clamp", timeout=60).verdict == "bounded"
+        low = check(o, n, "clamp", unwind=1, timeout=60)   # too few unwindings to reach the difference: says so
+        assert low.verdict == "bounded" and any("unwound at most 1" in a for a in low.assumptions)

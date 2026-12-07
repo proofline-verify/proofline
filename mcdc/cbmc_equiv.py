@@ -234,6 +234,7 @@ int main(void) {{
   printf("%d\\n", pl_diff);
 #else
   if (pl_diff) {{ PL_ERR: pl_pos = 0; }}
+  PL_REACH: pl_pos = 1;
 #endif
   return 0;
 }}
@@ -283,7 +284,11 @@ def _link(fo, fn, extra, td):
 
 
 def _cbmc(files, unwind, timeout, assertions, solver=()):
-    cmd = [CBMC, *files, "--error-label", "PL_ERR", "--unwind", str(unwind), "--json-ui", "--trace", *solver] \
+    # library loops (memcpy/memcmp/memset models) iterate over byte counts fixed by sizeof: give them their own,
+    # generous bound so the user-facing unwind bound applies to the analysed code only
+    lib = ",".join(f"{f}.{i}:1000000" for f in ("memcpy", "memcmp", "memset", "memmove", "__builtin_memcpy", "__builtin_memset") for i in range(2))
+    cmd = [CBMC, *files, "--error-label", "PL_ERR", "--error-label", "PL_REACH", "--unwind", str(unwind),
+           "--unwindset", lib, "--json-ui", "--trace", *solver] \
         + (["--unwinding-assertions"] if assertions else [])
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -335,6 +340,15 @@ def _decode(params, data):
     for name, t in params:
         b = re.sub(r"^(const|volatile)\s+", "", t)
         n = SIZES.get(b)
+        pm = re.match(r"^(?:const\s+|volatile\s+)*(.*?)\s*\*\s*(const\s*)?$", t)
+        if n is None and pm and SIZES.get(pm.group(1).strip()):
+            m = SIZES[pm.group(1).strip()]
+            sg = not pm.group(1).strip().startswith("unsigned")
+            vals = [int.from_bytes(bytes(data[pos + k * m:pos + (k + 1) * m]), "little", signed=sg) for k in range(PTR_ELEMS)]
+            null = data[pos + PTR_ELEMS * m] == 0
+            out.append(f"{name or '?'}=NULL" if null else f"{name or '?'}={{{', '.join(map(str, vals))}}}")
+            pos += PTR_ELEMS * m + 1
+            continue
         if n is None:
             out.append(f"bytes[{pos}:]={bytes(data[pos:]).hex()}")
             break
@@ -378,15 +392,21 @@ def _check(old_path, new_path, func, flags, extra, unwind, timeout):
         if errs and not props:
             return CbmcResult(func, "unsupported", note="cbmc: " + errs[-1][:160], assumptions=assume)
         nobody -= {"__CPROVER_assert"}
-        eq = next((v for k, v in props.items() if "error_label" in k), None)
+        labels = [v for k, v in props.items() if "error_label" in k]
+        # property order follows source order: PL_ERR first, PL_REACH second
+        eq = labels[0] if labels else None
+        reach = labels[1] if len(labels) > 1 else None
+        if reach is None or reach[0] != "FAILURE":
+            # the end of the harness is unreachable within the bounds: any "no difference" would be vacuous
+            return CbmcResult(func, "inconclusive", note="no complete execution within the unwind bound "
+                              f"({unwind}); raise --unwind", assumptions=assume)
         if eq is None:
             return CbmcResult(func, "inconclusive", note="no equivalence property in CBMC output", assumptions=assume)
         assume.append("inputs on which the original performs an invalid memory access or division by zero are excluded")
         ub_new = [(k, v) for k, v in props.items() if v[0] == "FAILURE" and k.startswith("pl_n_")
                   and any(w in k for w in ("pointer", "bounds", "division", "array"))]
-        ub_hit = None
+        ub_hit = ub_new[0][0] if ub_new else None
         if eq[0] == "SUCCESS" and ub_new:
-            ub_hit = ub_new[0][0]
             eq = ("FAILURE", ub_new[0][1][1])
             assume.append(f"new version: {ub_new[0][0]} can fail")
         unwound = all(s == "SUCCESS" for k, (s, _) in props.items() if "unwind" in k)
