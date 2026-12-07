@@ -141,6 +141,8 @@ def to_md(rows, base, head):
                 detail = f"`{cex}`: {r.get('note') or ''}"
             elif r["verdict"] == "bounded":
                 detail = "; ".join(r.get("assumptions") or ["within the loop unroll bound"])
+                if r.get("note"):
+                    detail = f"{r['note']}. Bounds: {detail}"
             else:
                 detail = r.get("note") or ""
             detail = detail.replace("|", "\\|")

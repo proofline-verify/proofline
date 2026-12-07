@@ -50,6 +50,9 @@ counterexample natively before reporting it.
 
 Inputs on which the *original* has undefined behaviour (NULL or out-of-bounds access, division by zero) are excluded.
 If the *rewrite* introduces such behaviour on an input the original handles, that is reported as `different`.
+Globals start at the program's initial values. A `proven` or `bounded` result is then rechecked with every mutable,
+non-pointer global starting at an arbitrary value (the same in both versions): if it still holds, the result says so;
+if the versions differ only from such a state, the result keeps its verdict and the note gives the entry values.
 Nightly, the [scoreboard workflow](../../actions/workflows/scoreboard.yml) runs the engine over all 467 functions of
 NASA OSAL and publishes how many it can verify.
 
@@ -87,8 +90,10 @@ python3 -m pytest -q tests
 - **External benchmark (public data):** 2,976 C functions rewritten by an LLM (SK2Decompile outputs on Bringup-Bench,
   both MIT/Apache-licensed). The checker confirmed 90 behaviour changes by running both versions; **20 of them pass the
   programs' own tests** (e.g. a `switch` that lost a `break`, an edge case returning `EOF` instead of `' '`, a read one past
-  a buffer window). 61 pairs were proven equivalent, 112 equivalent within stated bounds, 358 inconclusive, and 2,355 not
-  analysed (most because the rewrite does not compile). On 20 proven pairs, 10,000 native random inputs each found no
+  a buffer window). 61 pairs were proven equivalent, 112 equivalent within stated bounds, 406 inconclusive (no proof within the time or memory limit), and 2,307 not
+  analysed (most because the rewrite does not compile). Of the 173 proven or bounded results, 54 still hold when the
+  program's mutable globals start at arbitrary values; for the rest that recheck was inconclusive or out of time, so they
+  hold only from the program's initial globals. On 20 proven pairs, 10,000 native random inputs each found no
   difference. Details and reproduction: `out/equiv_external_hybrid.md` in the project HQ; benchmark harness `mcdc/equiv_external.py`.
 - `examples/flight_logic.c`: 32 generated tests reach 26/28 clang MC/DC pairs; both remaining gaps proven (one is a real
   dead condition). 2,500 random tests reach 28.6%.

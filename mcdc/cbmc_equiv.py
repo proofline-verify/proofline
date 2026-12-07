@@ -63,6 +63,7 @@ class CbmcResult:
     assumptions: list = field(default_factory=list)
     counterexample: str | None = None
     seconds: float = 0.0
+    entry_counterexample: str | None = None  # a difference that needs non-initial entry values of globals
 
 
 class Unsupported(Exception):
@@ -272,7 +273,48 @@ def _defined_symbols(text, flags):
     return names, {ln.split()[-1] for ln in und.splitlines() if ln.strip()}
 
 
-_ADAPT = {}  # how the rewrite's signature is adapted to the original's (set per check by _adapt_signature)
+ENTRY_TIMEOUT = 60  # seconds for the arbitrary-entry-state recheck
+class _ThreadDict:
+    """A dict per thread (the benchmark checks pairs in threads; per-check state must not leak between them)."""
+
+    def __init__(self, name, default):
+        self._name, self._default = name, default
+
+    def _d(self):
+        if not hasattr(_TL, self._name):
+            setattr(_TL, self._name, dict(self._default))
+        return getattr(_TL, self._name)
+
+    def __getitem__(self, k):
+        return self._d()[k]
+
+    def __setitem__(self, k, v):
+        self._d()[k] = v
+
+    def __contains__(self, k):
+        return k in self._d()
+
+    def __bool__(self):
+        return bool(self._d())
+
+    def get(self, k, default=None):
+        return self._d().get(k, default)
+
+    def update(self, other):
+        self._d().update(other)
+
+    def clear(self):
+        self._d().clear()
+
+
+_ENTRY = _ThreadDict("entry", {"nondet": False})  # True: mutable non-pointer globals start at arbitrary (equal) values instead of initial ones
+
+
+def _entry_free(t):
+    """Globals whose entry value may be arbitrary: not const (lookup tables keep their contents)."""
+    return not re.match(r"^\s*const\b", t)
+
+_ADAPT = _ThreadDict("adapt", {})  # how the rewrite's signature is adapted to the original's (set per check by _adapt_signature)
 _INTS = {"char": 1, "short": 2, "int": 4, "long": 8, "long long": 8, "int8_t": 1, "int16_t": 2, "int32_t": 4,
          "int64_t": 8, "short int": 2, "long int": 8, "long long int": 8}
 
@@ -339,7 +381,7 @@ def _harness(func, ret, params, globs, recs, native_bytes=None, elems=PTR_ELEMS)
         args.append((f"(pl_z{i} == 0 ? ({base} *)0 : pl_bo{i})", f"(pl_z{i} == 0 ? ({base} *)0 : pl_bn{i})"))
         post.append(f"if (!PL_SAME(pl_bo{i}, pl_bn{i}, sizeof pl_bo{i})) pl_diff |= 2;")
         assume.append(f"pointer parameter {i} is NULL or points to a buffer of {elems} elements")
-    gl, gp, pre = [], [], []
+    gl, gp, pre, gset = [], [], [], []
     for g, t in globs:
         if _has_ptr(t, recs):
             # pointer-valued: not comparable across versions; require both versions to leave it unchanged (bit 8)
@@ -350,6 +392,11 @@ def _harness(func, ret, params, globs, recs, native_bytes=None, elems=PTR_ELEMS)
         else:
             gl.append(g)
             post.append(f"memcpy(pl_oslot_{g}(), &{g}, sizeof {g}); if (!pl_geq_{g}()) pl_diff |= 4;")
+            if _ENTRY["nondet"] and _entry_free(t):
+                # arbitrary entry value, the same in both versions (read after the parameters: same byte order natively)
+                setup.append(f"PL_IN(&{g}, sizeof {g}); pl_gset_{g}(&{g});")
+                sizes.append(f"sizeof({g})")
+                gset.append(g)
     fo = "pl_old_main" if func == "main" else func  # the old unit renames the program's main (the harness has its own)
     ao = ", ".join(a if isinstance(a, str) else a[0] for a in args)
     an = ", ".join(a if isinstance(a, str) else a[1] for a in args)
@@ -384,6 +431,7 @@ void *memcpy(void *, const void *, unsigned long); int memcmp(const void *, cons
 int printf(const char *, ...); int fflush(); /* unprototyped: compatible with <stdio.h> */
 {newdecl}
 {''.join(f'int pl_geq_{g}(void); void *pl_oslot_{g}(void);' for g in gl)}
+{''.join(f'void pl_gset_{g}(const void *);' for g in gset)}
 {''.join(f'void pl_gsnap_{g}(void); int pl_gsame_{g}(void);' for g in gp)}
 void pl_reach(void);
 #define PL_EQ(a, b) ((a) == (b) || ((a) != (a) && (b) != (b)))
@@ -519,19 +567,20 @@ def _new_tu(text, rename, globs, recs):
             # directly (CBMC's array_equal through a void pointer is unreliable for multi-dimensional arrays)
             tail += (f"static PL_SNAPDECL(pl_os_{g}, {g});\n"
                      f"void *pl_oslot_{g}(void) {{ return &pl_os_{g}; }}\n"
-                     f"int pl_geq_{g}(void) {{ return PL_SAME(&pl_os_{g}, &{g}, sizeof {g}); }}\n")
+                     f"int pl_geq_{g}(void) {{ return PL_SAME(&pl_os_{g}, &{g}, sizeof {g}); }}\n"
+                     f"void pl_gset_{g}(const void *s) {{ memcpy(&{g}, s, sizeof {g}); }}\n")
     # witness that some execution reaches the comparison (asserted in the rewrite's unit, which is not turned into
     # assumptions): if it cannot fail, every execution was excluded or cut and an equivalence verdict would be vacuous
     tail += '#if !defined(PL_NATIVE) && !defined(PL_RANDOM)\nvoid pl_reach(void) { __CPROVER_assert(0, "pl_reach"); }\n#endif\n'
     return head + text + "\n" + tail
 
 
-def check(old_path, new_path, func, flags=(), extra=(), unwind=8, timeout=120, escalate=True):
+def check(old_path, new_path, func, flags=(), extra=(), unwind=8, timeout=120, escalate=True, entry_check=True):
     """escalate=False: use exactly `unwind` and the default pointer-buffer size (no retry with larger bounds)."""
     import time
     t0 = time.time()
     try:
-        r = _check(old_path, new_path, func, list(flags), list(extra), unwind, timeout, escalate)
+        r = _check(old_path, new_path, func, list(flags), list(extra), unwind, timeout, escalate, entry_check)
     except Unsupported as e:
         r = CbmcResult(func, "unsupported", note=str(e))
     r.seconds = round(time.time() - t0, 2)
@@ -676,7 +725,7 @@ def _decode(params, data, elems=PTR_ELEMS):
 LADDER_UNWIND, LADDER_ELEMS = 33, 32
 
 
-def _check(old_path, new_path, func, flags, extra, unwind, timeout, escalate=True):
+def _check(old_path, new_path, func, flags, extra, unwind, timeout, escalate=True, entry_check=True):
     import time
     t0 = time.time()
     _typedefs().clear()
@@ -689,6 +738,7 @@ def _check(old_path, new_path, func, flags, extra, unwind, timeout, escalate=Tru
     po = [(n, _norestrict(t)) for n, t in po]
     pn = [(n, _norestrict(t)) for n, t in pn]
     _ADAPT.clear()
+    _ENTRY["nondet"] = False
     _ADAPT.update(_adapt_signature(func, ro, po, rn, pn))
     if sorted(go) != sorted(gn):
         raise Unsupported("the two versions define different globals")
@@ -711,10 +761,35 @@ def _check(old_path, new_path, func, flags, extra, unwind, timeout, escalate=Tru
         r, vacuous = _attempt(func, old_text, new_text, old_cb, new_cb, defs_n, ro, po, go, so or sn, recs, extra, flags, uw, elems,
                               int(left))
         if res is None or vacuous is False and (r.verdict in ("proven", "bounded", "different") or res.verdict == "inconclusive"):
-            res = r  # larger bounds: a bounded verdict covers strictly more executions
+            res, res_bounds = r, (uw, elems)  # larger bounds: a bounded verdict covers strictly more executions
         # retry with larger bounds when the first result is vacuous or bounded (by loops or by pointer buffer size)
         retry = vacuous or (r.verdict == "bounded" and any(a.startswith("loops unwound") or "points to a buffer" in a
                                                             for a in r.assumptions))
+    free = [g for g, t in go if not _has_ptr(t, recs) and _entry_free(t)]
+    left = timeout - (time.time() - t0)
+    if free and res is not None and res.verdict in ("proven", "bounded") and entry_check and left >= 20:
+        # the result holds from the program's initial globals; check it from arbitrary entry values too
+        _ENTRY["nondet"] = True
+        try:
+            r2, vac2 = _attempt(func, old_text, new_text, old_cb, new_cb, defs_n, ro, po, go, so or sn, recs, extra, flags,
+                                *res_bounds, int(min(left, ENTRY_TIMEOUT)))
+        except Unsupported:
+            r2, vac2 = None, True
+        finally:
+            _ENTRY["nondet"] = False
+        if r2 is not None and not vac2 and r2.verdict == res.verdict:
+            res = r2  # same verdict for every entry state: the stronger statement
+        elif r2 is not None and r2.verdict == "different":
+            res.note = ((res.note + "; ") if res.note else "") + (
+                "holds only from the program's initial globals: with other entry values of "
+                f"{', '.join(free[:6])} the versions differ ({r2.note}; {r2.counterexample or 'see entry values'})")
+            res.entry_counterexample = r2.counterexample
+        if r2 is not None and r2.verdict == "different":
+            res.note = res.note.replace("; see entry values)", ")")
+        else:
+            res.assumptions = res.assumptions + [f"not checked from arbitrary entry values of globals ({(r2.verdict + ': ' + r2.note[:80]) if r2 else 'error'})"]
+    elif free and res is not None and res.verdict in ("proven", "bounded") and entry_check:
+        res.assumptions = res.assumptions + ["not checked from arbitrary entry values of globals (time budget used)"]
     outs = sorted(_output_calls(ao, func) | _output_calls(an, func))
     if outs and res is not None and res.verdict in ("proven", "bounded"):
         # output is not compared: "proven" would state more than was shown
@@ -729,7 +804,10 @@ def _attempt(func, old_text, new_text, old_cb, new_cb, defs_n, ro, po, go, stati
     harness, assume, nexpr = _harness(func, ro, po, go, recs, elems=elems)
     if statics:
         assume.append("static locals start at their initial values (first call); their final values are not compared")
-    if go:
+    if go and _ENTRY["nondet"]:
+        assume.append("mutable non-pointer globals start at arbitrary values, the same in both versions (const and "
+                      "pointer-valued globals at their initial values); their final values are compared")
+    elif go:
         assume.append("globals start at their initial values; their final values are compared")
     gptr = [g for g, t in go if _has_ptr(t, recs)]
     if gptr:
@@ -750,8 +828,9 @@ def _attempt(func, old_text, new_text, old_cb, new_cb, defs_n, ro, po, go, stati
             v = "inconclusive" if err == "timeout" or err.startswith("out of memory") else "unsupported"
             return CbmcResult(func, v, note=err, assumptions=assume), False
         props, errs, nobody = _status(msgs)
-        if errs and not props:
-            return CbmcResult(func, "unsupported", note="cbmc: " + errs[-1][:160], assumptions=assume), False
+        if errs and not props:  # resource exhaustion is not a language limit: no verdict, but not "unsupported"
+            v = "inconclusive" if "out of memory" in errs[-1].lower() else "unsupported"
+            return CbmcResult(func, v, note="cbmc: " + errs[-1][:160], assumptions=assume), False
         nobody -= {"__CPROVER_assert"}
         eq = next((v for k, v in props.items() if "error_label" in k), None)
         reach = next((v[0] for k, v in props.items() if k.startswith("pl_reach.")), None)
@@ -803,7 +882,8 @@ def _attempt(func, old_text, new_text, old_cb, new_cb, defs_n, ro, po, go, stati
         open(fzn, "w").write(_new_tu(new_text, defs_n, go, recs))
         nbytes = _native_size(fzo, fzn, td, nexpr)
         data = _bytes_from_trace(eq[1], nbytes) if nbytes is not None else None
-        cex = None if data is None else _decode(po, data, elems)
+        entry = [(f"entry {g}", t) for g, t in go if not _has_ptr(t, recs) and _entry_free(t)] if _ENTRY["nondet"] else []
+        cex = None if data is None else _decode(po + entry, data, elems)
         if data is None:
             return CbmcResult(func, "inconclusive", note="counterexample could not be replayed natively",
                               assumptions=assume), False
