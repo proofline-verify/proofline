@@ -72,7 +72,7 @@ def test_no_vacuous_bounded_verdict():
         r = check(o, n, "clamp", timeout=60)
         assert r.verdict == "different" and "s={" in r.counterexample
         assert check(o, o, "clamp", timeout=60).verdict == "bounded"
-        low = check(o, n, "clamp", unwind=1, timeout=60)   # too few unwindings to reach the difference: says so
+        low = check(o, n, "clamp", unwind=1, timeout=60, escalate=False)   # too few unwindings to reach the difference: says so
         assert low.verdict == "bounded" and any("unwound at most 1" in a for a in low.assumptions)
 
 

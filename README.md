@@ -84,6 +84,12 @@ python3 -m pytest -q tests
 ```
 
 ## Results so far (reproducible with the commands above)
+- **External benchmark (public data):** 2,976 C functions rewritten by an LLM (SK2Decompile outputs on Bringup-Bench,
+  both MIT/Apache-licensed). The checker confirmed 90 behaviour changes by running both versions; **20 of them pass the
+  programs' own tests** (e.g. a `switch` that lost a `break`, an edge case returning `EOF` instead of `' '`, a read one past
+  a buffer window). 53 pairs were proven equivalent, 120 equivalent within stated bounds, 249 inconclusive, and 2,464 not
+  analysed (most because the rewrite does not compile). On 20 proven pairs, 10,000 native random inputs each found no
+  difference. Details and reproduction: `out/equiv_external_hybrid.md` in the project HQ; benchmark harness `mcdc/equiv_external.py`.
 - `examples/flight_logic.c`: 32 generated tests reach 26/28 clang MC/DC pairs; both remaining gaps proven (one is a real
   dead condition). 2,500 random tests reach 28.6%.
 - Equivalence benchmark (`python3 -m mcdc.equiv_bench examples/flight_logic.c examples/equiv/variants.c`):

@@ -13,10 +13,21 @@ Verdicts (never stronger than what was shown):
   inconclusive  counterexample not reproduced natively, solver timeout, or a CBMC failure on supported code
   unsupported   the harness cannot model the function (reason in `note`)
 Outputs compared: return value, the memory behind every pointer parameter, and every global of the file.
+Globals that contain pointers cannot be compared across the two versions (each version's pointers point into its
+own copy of the program), so for them the harness requires that neither version modifies them; if one does, the
+result is at most inconclusive.
+Termination: if the original calls exit()/abort()/fails an assert on some input, a "no difference" result is
+inconclusive (those inputs cannot be compared); the rewrite terminating the program on an input where the original
+returns is a difference.
 Entry state: globals and static locals hold their initial values unless listed in `assumptions` as nondet.
+Static locals are not compared after the call (only the first call is covered; see `assumptions`).
+Shared sources (`extra`) are linked once and their state is NOT reset between the two calls; memory-safety checks
+inside them are assumptions for both versions (listed in `assumptions`). To compare library state and output too,
+make the library part of each version's file instead.
 Semantics: CBMC's (signed overflow wraps as with -fwrapv; reads of uninitialised memory are arbitrary values).
 
-usage: python3 -m mcdc.cbmc_equiv old.c new.c FUNC [-I dir] [-D X] [--extra shared.c] [--unwind 8]
+usage: python3 -m mcdc.cbmc_equiv old.c new.c FUNC [-I dir] [-D X] [-f flag] [--extra shared.c] [--unwind 8]
+       python3 -m mcdc.cbmc_equiv old.c new.c FUNC ... --random 10000   (native random differential test)
 """
 from __future__ import annotations
 
@@ -28,15 +39,18 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from dataclasses import asdict, dataclass, field
 
 from . import sandbox
 
 CLANG = os.environ.get("CLANG", "clang")
 CBMC = os.environ.get("CBMC", "cbmc")
-# preprocess with gcc when present: glibc headers seen through clang declare types (_Float32...) CBMC rejects
-PP = os.environ.get("PL_PP") or ("gcc" if shutil.which("gcc") else CLANG)
 PTR_ELEMS = 4
+# Accept what gcc <= 13 accepts with a warning (and what CBMC's front end accepts); clang >= 16 makes these errors.
+LENIENT = ["-Wno-error=implicit-function-declaration", "-Wno-error=implicit-int", "-Wno-error=int-conversion",
+           "-Wno-error=incompatible-function-pointer-types", "-Wno-error=incompatible-pointer-types",
+           "-Wno-error=return-type"]
 SCALAR = re.compile(r"^(const\s+|volatile\s+)*(_Bool|bool|char|signed char|unsigned char|short|unsigned short|int|unsigned int|"
                     r"long|unsigned long|long long|unsigned long long|float|double|long double|__int128|unsigned __int128)$")
 
@@ -55,6 +69,17 @@ class Unsupported(Exception):
     pass
 
 
+def _first_error(stderr):
+    lines = stderr.strip().splitlines()
+    err = next((ln for ln in lines if "error:" in ln), lines[-1] if lines else "?")
+    return re.sub(r"^.*?error:\s*", "", err)[:160]
+
+
+# preprocess with gcc when present for the CBMC view: glibc headers seen through clang declare types (_Float32...)
+# CBMC rejects. The clang view is kept for the AST, symbols and native builds.
+PP = os.environ.get("PL_PP") or ("gcc" if shutil.which("gcc") else CLANG)
+
+
 def _flatten(path, flags, pp=CLANG):
     r = subprocess.run([pp, "-E", "-P", "-w", "-std=gnu11", *flags, path], capture_output=True, text=True)
     if r.returncode:
@@ -63,20 +88,28 @@ def _flatten(path, flags, pp=CLANG):
 
 
 def _ast(text):
-    r = subprocess.run([CLANG, "-Xclang", "-ast-dump=json", "-fsyntax-only", "-w", "-std=gnu11", "-x", "c", "-"],
+    r = subprocess.run([CLANG, "-Xclang", "-ast-dump=json", "-fsyntax-only", "-w", "-std=gnu11", *LENIENT, "-x", "c", "-"],
                        input=text, capture_output=True, text=True)
     if r.returncode:
-        raise Unsupported("does not compile: " + (r.stderr.strip().splitlines() or ["?"])[-1][:160])
+        raise Unsupported("does not compile: " + _first_error(r.stderr))
     ast = json.loads(r.stdout)
     for e in ast.get("inner", []):
         if e.get("kind") == "TypedefDecl" and not e.get("isImplicit"):
             u = e["type"].get("desugaredQualType") or e["type"]["qualType"]
             if not re.search(r"\(|\[|struct \(anonymous|union \(anonymous|enum \(anonymous", u):
-                TYPEDEFS[e["name"]] = u
+                _typedefs()[e["name"]] = u
     return ast
 
 
-TYPEDEFS: dict = {}
+# typedef name -> underlying type, for the check in progress. Per thread and reset by every check: typedef names of
+# one program must not leak into another (a name that is a typedef in one file can be a variable in the next).
+_TL = threading.local()
+
+
+def _typedefs():
+    if not hasattr(_TL, "typedefs"):
+        _TL.typedefs = {}
+    return _TL.typedefs
 
 
 def _ty(t):
@@ -85,8 +118,9 @@ def _ty(t):
 
 def _resolve(t):
     """Replace typedef names (collected from the AST being read) by their underlying types."""
+    td = _typedefs()
     for _ in range(8):
-        n = re.sub(r"\b[A-Za-z_]\w*\b", lambda m: TYPEDEFS.get(m.group(0), m.group(0)), t)
+        n = re.sub(r"\b[A-Za-z_]\w*\b", lambda m: td.get(m.group(0), m.group(0)), t)
         if n == t:
             break
         t = n
@@ -138,6 +172,26 @@ def _summary(ast, func):
     return ret, params, globs, statics, variadic
 
 
+def _unstatic(text, ast, func):
+    """Give the rewrite's `func` external linkage (drop `static` from its declarations): the harness lives in the
+    other translation unit and must be able to call it. Linkage does not change what the function computes."""
+    b = text.encode()
+    cuts = []
+    for e in ast.get("inner", []):
+        if e.get("kind") == "FunctionDecl" and e.get("name") == func and e.get("storageClass") == "static":
+            off = e.get("range", {}).get("begin", {}).get("offset")
+            if off is not None and b[off:off + 6] == b"static":
+                cuts.append(off)
+    for off in sorted(cuts, reverse=True):
+        b = b[:off] + b"      " + b[off + 6:]
+    return b.decode()
+
+
+def _unstatic_text(text, func):
+    """_unstatic for a view without an AST (the gcc-preprocessed one): drop `static` from declarations of func."""
+    return re.sub(r"\bstatic\b(?=[^;{}()=]*\b" + re.escape(func) + r"\s*\()", "      ", text)
+
+
 def _scalar(t, recs):
     if SCALAR.match(t) or t.startswith("enum "):
         return True
@@ -157,13 +211,29 @@ def _pointee_ok(t, recs, depth=0):
     return False
 
 
+def _has_ptr(t, recs, depth=0):
+    """Does a value of type t contain a pointer (or a record we cannot see into)? Its bytes then differ between
+    the two versions even when they behave the same, so it cannot be compared bytewise."""
+    t = re.sub(r"^((const|volatile)\s+)+", "", t.strip())
+    if "*" in t or "(" in t:
+        return True
+    m = re.match(r"^(.*?)\s*(\[\d*\])+$", t)
+    if m:
+        return _has_ptr(m.group(1), recs, depth + 1)
+    if _scalar(t, recs):
+        return False
+    if t in recs and depth < 8:
+        return any(_has_ptr(f, recs, depth + 1) for f in recs[t])
+    return True
+
+
 def _defined_symbols(text, flags):
     with tempfile.TemporaryDirectory() as td:
         c, o = os.path.join(td, "x.c"), os.path.join(td, "x.o")
         open(c, "w").write(text)
-        r = subprocess.run([CLANG, "-c", "-w", "-std=gnu11", "-O0", c, "-o", o], capture_output=True, text=True)
+        r = subprocess.run([CLANG, "-c", "-w", "-std=gnu11", *LENIENT, "-O0", c, "-o", o], capture_output=True, text=True)
         if r.returncode:
-            raise Unsupported("does not compile: " + (r.stderr.strip().splitlines() or ["?"])[-1][:160])
+            raise Unsupported("does not compile: " + _first_error(r.stderr))
         nm = subprocess.run(["nm", "--defined-only", o], capture_output=True, text=True, check=True).stdout
         und = subprocess.run(["nm", "--undefined-only", o], capture_output=True, text=True, check=True).stdout
     names = {ln.split()[-1] for ln in nm.splitlines() if ln.strip() and ln.split()[-2] in "TtDdBbRrCcVvWw"}
@@ -171,7 +241,7 @@ def _defined_symbols(text, flags):
     return names, {ln.split()[-1] for ln in und.splitlines() if ln.strip()}
 
 
-def _harness(func, ret, params, globs, recs, native_bytes=None):
+def _harness(func, ret, params, globs, recs, native_bytes=None, elems=PTR_ELEMS):
     """Harness appended to the old TU. Inputs come from one byte array (nondet under CBMC, the counterexample
     natively), so a counterexample is replayed exactly by copying that array."""
     decls, setup, args, post, sizes, assume = [], [], [], [], [], []
@@ -186,77 +256,192 @@ def _harness(func, ret, params, globs, recs, native_bytes=None):
         if not m or not _pointee_ok(m.group(1), recs) or "void" == m.group(1).strip():
             raise Unsupported(f"parameter type not modelled: {t}")
         base = re.sub(r"^(const|volatile)\s+", "", m.group(1).strip())
-        decls.append(f"{base} pl_bo{i}[{PTR_ELEMS}]; {base} pl_bn{i}[{PTR_ELEMS}]; unsigned char pl_z{i};")
+        decls.append(f"{base} pl_bo{i}[{elems}]; {base} pl_bn{i}[{elems}]; unsigned char pl_z{i};")
         setup.append(f"PL_IN(pl_bo{i}, sizeof pl_bo{i}); memcpy(pl_bn{i}, pl_bo{i}, sizeof pl_bo{i}); PL_IN(&pl_z{i}, 1);")
-        sizes += [f"sizeof({base}) * {PTR_ELEMS}", "1"]
+        sizes += [f"sizeof({base}) * {elems}", "1"]
         args.append((f"(pl_z{i} == 0 ? ({base} *)0 : pl_bo{i})", f"(pl_z{i} == 0 ? ({base} *)0 : pl_bn{i})"))
-        post.append(f"if (memcmp(pl_bo{i}, pl_bn{i}, sizeof pl_bo{i})) pl_diff |= 2;")
-        assume.append(f"pointer parameter {i} is NULL or points to a buffer of {PTR_ELEMS} elements")
-    gl = []
+        post.append(f"if (!PL_SAME(pl_bo{i}, pl_bn{i}, sizeof pl_bo{i})) pl_diff |= 2;")
+        assume.append(f"pointer parameter {i} is NULL or points to a buffer of {elems} elements")
+    gl, gp, pre = [], [], []
     for g, t in globs:
-        gl.append(g)
-        post.append(f"if (!pl_geq_{g}(&{g})) pl_diff |= 4;")
+        if _has_ptr(t, recs):
+            # pointer-valued: not comparable across versions; require both versions to leave it unchanged (bit 8)
+            gp.append(g)
+            decls.append(f"PL_SNAPDECL(pl_gs_{g}, {g});")
+            pre.append(f"memcpy(&pl_gs_{g}, &{g}, sizeof {g}); pl_gsnap_{g}();")
+            post.append(f"if (!PL_SAME(&pl_gs_{g}, &{g}, sizeof {g}) || !pl_gsame_{g}()) pl_diff |= 8;")
+        else:
+            gl.append(g)
+            post.append(f"memcpy(pl_oslot_{g}(), &{g}, sizeof {g}); if (!pl_geq_{g}()) pl_diff |= 4;")
+    fo = "pl_old_main" if func == "main" else func  # the old unit renames the program's main (the harness has its own)
     ao = ", ".join(a if isinstance(a, str) else a[0] for a in args)
     an = ", ".join(a if isinstance(a, str) else a[1] for a in args)
-    call = (f"{ret} pl_ro = {func}({ao}); {ret} pl_rn = pl_n_{func}({an}); if (!PL_EQ(pl_ro, pl_rn)) pl_diff |= 1;"
-            if ret != "void" else f"{func}({ao}); pl_n_{func}({an});")
-    if ret != "void" and not _scalar(ret, recs):
-        if ret in recs or ret.startswith("struct ") or ret.startswith("union "):
-            call = (f"{ret} pl_ro = {func}({ao}); {ret} pl_rn = pl_n_{func}({an}); "
-                    "if (memcmp(&pl_ro, &pl_rn, sizeof pl_ro)) pl_diff |= 1;")
-        else:
-            raise Unsupported(f"return type not modelled: {ret}")
+    if ret == "void":
+        call_o, call_n, cmp = f"{fo}({ao});", f"pl_n_{func}({an});", ""
+    elif _scalar(ret, recs):
+        call_o, call_n = f"{ret} pl_ro = {fo}({ao});", f"{ret} pl_rn = pl_n_{func}({an});"
+        cmp = "if (!PL_EQ(pl_ro, pl_rn)) pl_diff |= 1;"
+    elif (ret in recs or ret.startswith("struct ") or ret.startswith("union ")) and not _has_ptr(ret, recs):
+        call_o, call_n = f"{ret} pl_ro = {fo}({ao});", f"{ret} pl_rn = pl_n_{func}({an});"
+        cmp = "if (!PL_SAME(&pl_ro, &pl_rn, sizeof pl_ro)) pl_diff |= 1;"
+    else:
+        raise Unsupported(f"return type not modelled: {ret}")
     nbytes = " + ".join(sizes) or "1"
     src = f"""
 #undef main
 void *memcpy(void *, const void *, unsigned long); int memcmp(const void *, const void *, unsigned long);
-int printf(const char *, ...);
-extern __typeof__({func}) pl_n_{func};
-{''.join(f'int pl_geq_{g}(const void *);' for g in gl)}
+{PL_SAME_DEF}
+int printf(const char *, ...); int fflush(void *);
+extern __typeof__({fo}) pl_n_{func};
+{''.join(f'int pl_geq_{g}(void); void *pl_oslot_{g}(void);' for g in gl)}
+{''.join(f'void pl_gsnap_{g}(void); int pl_gsame_{g}(void);' for g in gp)}
+void pl_reach(void);
 #define PL_EQ(a, b) ((a) == (b) || ((a) != (a) && (b) != (b)))
 static unsigned long pl_pos;
-#ifdef PL_NATIVE
+static int pl_phase;
+#if defined(PL_NATIVE)
 static const unsigned char pl_bytes[] = {{ {", ".join(map(str, native_bytes or [0]))} }};
-#define PL_IN(p, n) (memcpy((p), pl_bytes + pl_pos, (n)), pl_pos += (n))
+#elif defined(PL_RANDOM)
+static unsigned char pl_bytes[{nbytes}];
+static int pl_pfd = -1;
+long write(int, const void *, unsigned long);
 #else
 #define PL_DECL_BYTES unsigned char pl_bytes[{nbytes}];
-#define PL_IN(p, n) (memcpy((p), pl_bytes + pl_pos, (n)), pl_pos += (n))
+/* Program termination under CBMC (its own models end the path silently, which would make those executions
+   vacuously equal). In the original (phase 0): never returns, so the unwinding assertion of pl_halt fails and a
+   "no difference" result is reported inconclusive. In the rewrite after the original returned (phase 1): a difference. */
+static void pl_report(int d) {{ if (d) {{ PL_ERR: pl_pos = 0; }} }}
+static volatile int pl_spin; /* a loop body: CBMC turns empty self-loops into assume(false) */
+static void pl_halt(void) {{ if (pl_phase) pl_report(16); for (;;) pl_spin++; }}
+void exit(int c) {{ pl_halt(); }}
+void _Exit(int c) {{ pl_halt(); }}
+void abort(void) {{ pl_halt(); }}
+void _exit(int c) {{ pl_halt(); }}
+void quick_exit(int c) {{ pl_halt(); }}
+void __assert_fail(const char *a, const char *f, unsigned int l, const char *fn) {{ pl_halt(); }}
 #endif
 #ifndef PL_DECL_BYTES
 #define PL_DECL_BYTES
 #endif
-int main(void) {{
+#define PL_IN(p, n) (memcpy((p), pl_bytes + pl_pos, (n)), pl_pos += (n))
+static int pl_compare(void) {{
   PL_DECL_BYTES
   int pl_diff = 0;
   {' '.join(decls)}
   {' '.join(setup)}
-  {call}
+  {' '.join(pre)}
+  {call_o}
+  pl_phase = 1;
+#if defined(PL_NATIVE)
+  printf("pl_phase1\\n"); fflush(0);
+#elif defined(PL_RANDOM)
+  if (pl_pfd >= 0) write(pl_pfd, "p", 1);
+#endif
+  {call_n}
+  {cmp}
   {' '.join(post)}
+#if !defined(PL_NATIVE) && !defined(PL_RANDOM)
+  pl_reach();
+#endif
+  return pl_diff;
+}}
+#if defined(PL_RANDOM)
+{RANDOM_MAIN}
+#else
+int main(void) {{
+  int pl_diff = pl_compare();
 #ifdef PL_NATIVE
   printf("%d\\n", pl_diff);
 #else
-  if (pl_diff) {{ PL_ERR: pl_pos = 0; }}
-  PL_REACH: pl_pos = 1;
+  pl_report(pl_diff);
 #endif
   return 0;
 }}
+#endif
 """
     return src, assume, nbytes
 
 
-def _new_tu(text, rename, globs):
+# Native random differential test (PL_RANDOM): each input runs in a forked child (fresh globals, alarm); the child
+# signals through a pipe once the original has returned, and exits with 100 + the difference bits.
+RANDOM_MAIN = r"""
+int pipe(int *); int fork(void); int waitpid(int, int *, int); void _exit(int); unsigned alarm(unsigned);
+long read(int, void *, unsigned long); int close(int);
+int main(int argc, char **argv) {
+  unsigned long n = 0, seed = 0, i, j, ok = 0, diff = 0, ptrmod = 0, skipped = 0, newfail = 0;
+  const char *p;
+  for (p = argv[1]; *p; p++) n = n * 10 + (unsigned long)(*p - '0');
+  for (p = argv[2]; *p; p++) seed = seed * 10 + (unsigned long)(*p - '0');
+  unsigned long long s = seed * 2654435761ull + 88172645463325252ull;
+  int first = 1;
+  for (i = 0; i < n; i++) {
+    for (j = 0; j < sizeof pl_bytes; j++) {
+      s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+      unsigned r = (unsigned)(s >> 24) % 100;
+      pl_bytes[j] = r < 25 ? 0 : r < 35 ? 0xff : r < 50 ? (unsigned char)(1 + (s >> 40) % 10) : (unsigned char)(s >> 48);
+    }
+    int fd[2], st = 0;
+    if (pipe(fd)) return 2;
+    int pid = fork();
+    if (pid == 0) { close(fd[0]); pl_pfd = fd[1]; alarm(5); pl_pos = 0; _exit(100 + pl_compare()); }
+    close(fd[1]);
+    char c; long got = read(fd[0], &c, 1);
+    close(fd[0]);
+    waitpid(pid, &st, 0);
+    int exited = (st & 0x7f) == 0, code = (st >> 8) & 0xff;
+    if (exited && code >= 100 && code < 132) {
+      int d = code - 100;
+      if (d & 7) diff++; else if (d & 8) ptrmod++; else { ok++; continue; }
+    } else if (got != 1) { skipped++; continue; }
+    else newfail++;
+    if (first) {
+      first = 0; printf("first ");
+      for (j = 0; j < sizeof pl_bytes; j++) printf("%02x", pl_bytes[j]);
+      printf(" status %d\n", st); fflush(0);
+    }
+  }
+  printf("runs %lu ok %lu diff %lu ptrmod %lu skipped %lu newfail %lu\n", n, ok, diff, ptrmod, skipped, newfail);
+  return 0;
+}
+"""
+
+
+# Object comparison: memcmp both natively and under CBMC, whose memcmp/memcpy models are loops: they get their own
+# unwind bound (--unwindset in _cbmc), so a big object is compared whole instead of its first `unwind` bytes (the
+# old harness: everything past them was cut, which made results vacuous). __CPROVER_array_equal was tried and is
+# not used: through pointers it reported equal 2-D arrays, and equal local buffers written via memcpy, as different.
+PL_SAME_DEF = """#define PL_SAME(a, b, n) (memcmp((a), (b), (n)) == 0)
+#define PL_SNAPDECL(name, g) unsigned char name[sizeof(g)]"""
+
+
+def _new_tu(text, rename, globs, recs):
     head = "".join(f"#define {n} pl_n_{n}\n" for n in sorted(rename))
-    head += "int memcmp(const void *, const void *, unsigned long);\n" if globs else ""
-    tail = "".join(f"int pl_geq_{g}(const void *v) {{ return memcmp(&{g}, v, sizeof {g}) == 0; }}\n"
-                   for g, _ in globs)
+    head += ("int memcmp(const void *, const void *, unsigned long); "
+             "void *memcpy(void *, const void *, unsigned long);\n" + PL_SAME_DEF + "\n") if globs else ""
+    tail = ""
+    for g, t in globs:
+        if _has_ptr(t, recs):
+            tail += (f"static PL_SNAPDECL(pl_gs_{g}, {g});\n"
+                     f"void pl_gsnap_{g}(void) {{ memcpy(&pl_gs_{g}, &{g}, sizeof {g}); }}\n"
+                     f"int pl_gsame_{g}(void) {{ return PL_SAME(&pl_gs_{g}, &{g}, sizeof {g}); }}\n")
+        else:
+            # the original's final value is copied into a slot of this unit, so the comparison names both objects
+            # directly (CBMC's array_equal through a void pointer is unreliable for multi-dimensional arrays)
+            tail += (f"static PL_SNAPDECL(pl_os_{g}, {g});\n"
+                     f"void *pl_oslot_{g}(void) {{ return &pl_os_{g}; }}\n"
+                     f"int pl_geq_{g}(void) {{ return PL_SAME(&pl_os_{g}, &{g}, sizeof {g}); }}\n")
+    # witness that some execution reaches the comparison (asserted in the rewrite's unit, which is not turned into
+    # assumptions): if it cannot fail, every execution was excluded or cut and an equivalence verdict would be vacuous
+    tail += '#if !defined(PL_NATIVE) && !defined(PL_RANDOM)\nvoid pl_reach(void) { __CPROVER_assert(0, "pl_reach"); }\n#endif\n'
     return head + text + "\n" + tail
 
 
-def check(old_path, new_path, func, flags=(), extra=(), unwind=8, timeout=120):
+def check(old_path, new_path, func, flags=(), extra=(), unwind=8, timeout=120, escalate=True):
+    """escalate=False: use exactly `unwind` and the default pointer-buffer size (no retry with larger bounds)."""
     import time
     t0 = time.time()
     try:
-        r = _check(old_path, new_path, func, list(flags), list(extra), unwind, timeout)
+        r = _check(old_path, new_path, func, list(flags), list(extra), unwind, timeout, escalate)
     except Unsupported as e:
         r = CbmcResult(func, "unsupported", note=str(e))
     r.seconds = round(time.time() - t0, 2)
@@ -282,28 +467,54 @@ def _link(fo, fn, extra, td):
         if r.returncode:
             raise Unsupported("goto-instrument failed")
     gc([o2, n2], a)
-    # program termination ends a path before the comparison; without this, inputs on which either version calls
-    # exit/abort would silently drop out of a "no difference" result (found by the competitor benchmark: fy_shuffle)
-    a2 = os.path.join(td, "all2.gb")
-    r = subprocess.run(["goto-instrument", "--generate-function-body", "(exit|_exit|_Exit|abort|__assert_fail|quick_exit)",
-                        "--generate-function-body-options", "assert-false-assume-false", a, a2], capture_output=True, text=True)
-    return a2 if r.returncode == 0 else a
+    return a
+
+
+CBMC_MEM = int(os.environ.get("PL_CBMC_MEM_GB", "3")) << 30
+
+
+def run_group(cmd, timeout, mem=None, **kw):
+    """subprocess.run in a new process group, killed as a whole on timeout: CBMC's z3 child would otherwise outlive
+    a timed-out cbmc and keep eating CPU and memory. Optional address-space limit (inherited by children)."""
+    import resource
+    import signal
+
+    def pre():
+        if mem:
+            resource.setrlimit(resource.RLIMIT_AS, (mem, mem))
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+                         preexec_fn=pre, **kw)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        raise
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
 
 
 def _cbmc(files, unwind, timeout, assertions, solver=()):
+    # --no-self-loops-to-assumptions: by default CBMC turns `while (c) ;` into assume(!c)-like cuts, which would
+    # silently exclude non-terminating executions instead of failing the unwinding assertion
+    # --object-bits 12: whole programs + libmin exceed CBMC's default 256 objects ("too many addressed objects");
+    # 12 bits for objects still leaves 52 offset bits.
     # library loops (memcpy/memcmp/memset models) iterate over byte counts fixed by sizeof: give them their own,
-    # generous bound so the user-facing unwind bound applies to the analysed code only
-    lib = ",".join(f"{f}.{i}:1000000" for f in ("memcpy", "memcmp", "memset", "memmove", "__builtin_memcpy", "__builtin_memset") for i in range(2))
-    cmd = [CBMC, *files, "--error-label", "PL_ERR", "--error-label", "PL_REACH", "--unwind", str(unwind),
-           "--unwindset", lib, "--json-ui", "--trace", *solver] \
+    # generous bound so the user-facing unwind bound applies to the analysed code only (cut library loops made
+    # results vacuous; the pl_reach witness reports any remaining vacuity)
+    lib = ",".join(f"{f}.{i}:1000000" for f in ("memcpy", "memcmp", "memset", "memmove", "__builtin_memcpy",
+                                                 "__builtin_memset") for i in range(2))
+    cmd = [CBMC, *files, "--error-label", "PL_ERR", "--unwind", str(unwind), "--unwindset", lib, "--json-ui", "--trace",
+           "--no-self-loops-to-assumptions", "--object-bits", "12", *solver] \
         + (["--unwinding-assertions"] if assertions else [])
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = run_group(cmd, timeout, mem=CBMC_MEM)
     except subprocess.TimeoutExpired:
         return None, "timeout"
     try:
         msgs = json.loads(p.stdout)
     except json.JSONDecodeError:
+        if p.returncode < 0 or "bad_alloc" in p.stderr or "out of memory" in (p.stderr + p.stdout).lower():
+            return None, f"out of memory ({CBMC_MEM >> 30} GB limit)"
         return None, "cbmc: " + ((p.stderr or p.stdout).strip().splitlines() or ["no output"])[-1][:160]
     return msgs, None
 
@@ -341,8 +552,9 @@ SIZES = {"_Bool": 1, "bool": 1, "char": 1, "signed char": 1, "unsigned char": 1,
          "unsigned int": 4, "long": 8, "unsigned long": 8, "long long": 8, "unsigned long long": 8}
 
 
-def _decode(params, data):
-    """Readable counterexample for leading scalar integer parameters (x86-64 sizes); hex for the rest."""
+def _decode(params, data, elems=PTR_ELEMS):
+    """Readable counterexample for leading scalar integer / pointer-to-integer parameters (x86-64 sizes); hex for
+    the rest."""
     out, pos = [], 0
     for name, t in params:
         b = re.sub(r"^(const|volatile)\s+", "", t)
@@ -351,10 +563,10 @@ def _decode(params, data):
         if n is None and pm and SIZES.get(pm.group(1).strip()):
             m = SIZES[pm.group(1).strip()]
             sg = not pm.group(1).strip().startswith("unsigned")
-            vals = [int.from_bytes(bytes(data[pos + k * m:pos + (k + 1) * m]), "little", signed=sg) for k in range(PTR_ELEMS)]
-            null = data[pos + PTR_ELEMS * m] == 0
+            vals = [int.from_bytes(bytes(data[pos + k * m:pos + (k + 1) * m]), "little", signed=sg) for k in range(elems)]
+            null = data[pos + elems * m] == 0
             out.append(f"{name or '?'}=NULL" if null else f"{name or '?'}={{{', '.join(map(str, vals))}}}")
-            pos += PTR_ELEMS * m + 1
+            pos += elems * m + 1
             continue
         if n is None:
             out.append(f"bytes[{pos}:]={bytes(data[pos:]).hex()}")
@@ -365,108 +577,168 @@ def _decode(params, data):
     return ", ".join(out)
 
 
-def _check(old_path, new_path, func, flags, extra, unwind, timeout):
-    old_text, new_text = _flatten(old_path, flags), _flatten(new_path, flags)   # clang view: AST, symbols, native
-    try:  # gcc view of the same sources for CBMC (glibc through clang declares types CBMC rejects)
-        old_cb, new_cb = _flatten(old_path, flags, PP), _flatten(new_path, flags, PP)
-    except Unsupported:
-        old_cb, new_cb = old_text, new_text
+# Attempts: (unwind, pointer buffer elements). The second one is used, within the remaining time, when the first is
+# vacuous (no execution of the original reaches the comparison: e.g. a 16-iteration loop with unwind 8, or a 16-byte
+# state behind a pointer modelled as 4 elements) or bounded at all (loops cut, or pointer buffers of 4 elements:
+# inputs on which the original writes past a 4-element buffer are excluded as invalid accesses, which can leave only
+# a trivial path compared, e.g. a function that always writes frac[6..9]). Its result replaces the first one only if
+# it is not weaker (a timeout keeps the first result).
+LADDER_UNWIND, LADDER_ELEMS = 33, 32
+
+
+def _check(old_path, new_path, func, flags, extra, unwind, timeout, escalate=True):
+    import time
+    t0 = time.time()
+    _typedefs().clear()
+    old_text, new_text = _flatten(old_path, flags), _flatten(new_path, flags)
     ao, an = _ast(old_text), _ast(new_text)
     ro, po, go, so, vo = _summary(ao, func)
     rn, pn, gn, sn, vn = _summary(an, func)
     if vo or vn:
         raise Unsupported("variadic function")
-    if [t for _, t in po] != [t for _, t in pn] or ro != rn:
+    unq = lambda t: re.sub(r"\b(const|volatile)\b\s*", "", t).strip()  # qualifiers do not change what is passed
+    if [unq(t) for _, t in po] != [unq(t) for _, t in pn] or unq(ro) != unq(rn):
         raise Unsupported("signatures differ")
     if sorted(go) != sorted(gn):
         raise Unsupported("the two versions define different globals")
     recs = _records(ao)
-    defs_o, und_o = _defined_symbols(old_text, flags)
-    defs_n, und_n = _defined_symbols(new_text, flags)
-    harness, assume, nexpr = _harness(func, ro, po, go, recs)
-    if so or sn:
-        assume.append("static locals start at their initial values (first call)")
+    new_text = _unstatic(new_text, an, func)
+    try:  # gcc view of the same sources for CBMC
+        old_cb, new_cb = _flatten(old_path, flags, PP), _unstatic_text(_flatten(new_path, flags, PP), func)
+    except Unsupported:
+        old_cb, new_cb = old_text, new_text
+    defs_n, _ = _defined_symbols(new_text, flags)
+    _defined_symbols(old_text, flags)  # the original must compile too
+    attempts = [(unwind, PTR_ELEMS)]
+    if escalate and (LADDER_UNWIND, LADDER_ELEMS) != (unwind, PTR_ELEMS):
+        attempts.append((max(unwind, LADDER_UNWIND), LADDER_ELEMS))
+    res, retry = None, True
+    for k, (uw, elems) in enumerate(attempts):
+        left = timeout - (time.time() - t0)
+        if k and (left < 20 or not retry):
+            break
+        r, vacuous = _attempt(func, old_text, new_text, old_cb, new_cb, defs_n, ro, po, go, so or sn, recs, extra, flags, uw, elems,
+                              int(left))
+        if res is None or vacuous is False and (r.verdict in ("proven", "bounded", "different") or res.verdict == "inconclusive"):
+            res = r  # larger bounds: a bounded verdict covers strictly more executions
+        # retry with larger bounds when the first result is vacuous or bounded (by loops or by pointer buffer size)
+        retry = vacuous or (r.verdict == "bounded" and any(a.startswith("loops unwound") or "points to a buffer" in a
+                                                            for a in r.assumptions))
+    return res
+
+
+def _attempt(func, old_text, new_text, old_cb, new_cb, defs_n, ro, po, go, statics, recs, extra, flags, unwind, elems, timeout):
+    """One CBMC run. Returns (result, vacuous)."""
+    harness, assume, nexpr = _harness(func, ro, po, go, recs, elems=elems)
+    if statics:
+        assume.append("static locals start at their initial values (first call); their final values are not compared")
     if go:
         assume.append("globals start at their initial values; their final values are compared")
+    gptr = [g for g, t in go if _has_ptr(t, recs)]
+    if gptr:
+        assume.append("pointer-valued globals must be left unchanged by both versions: " + ", ".join(gptr)[:200])
+    if extra:
+        assume.append("shared sources: invalid memory accesses and divisions by zero inside them are excluded for both "
+                      "versions, and their state is not reset between the two calls")
     with tempfile.TemporaryDirectory(prefix="pl_cbmc_") as td:
         fo, fn = os.path.join(td, "old.c"), os.path.join(td, "new.c")
         open(fo, "w").write("#define main pl_old_main\n" + old_cb + "\n" + harness)
-        open(fn, "w").write(_new_tu(new_cb, defs_n, go))
+        open(fn, "w").write(_new_tu(new_cb, defs_n, go, recs))
         files = [_link(fo, fn, extra, td)]
         # SAT backend first (fast on control-heavy code); Z3 on timeout (wide multiplication, where SAT stalls)
         msgs, err = _cbmc(files, unwind, max(10, timeout // 3), True)
         if err == "timeout" and shutil.which("z3"):
-            msgs, err = _cbmc(files, unwind, timeout - max(10, timeout // 3), True, ("--z3",))
+            msgs, err = _cbmc(files, unwind, max(10, timeout - max(10, timeout // 3)), True, ("--z3",))
         if err:
-            return CbmcResult(func, "inconclusive" if err == "timeout" else "unsupported", note=err, assumptions=assume)
+            v = "inconclusive" if err == "timeout" or err.startswith("out of memory") else "unsupported"
+            return CbmcResult(func, v, note=err, assumptions=assume), False
         props, errs, nobody = _status(msgs)
         if errs and not props:
-            return CbmcResult(func, "unsupported", note="cbmc: " + errs[-1][:160], assumptions=assume)
+            return CbmcResult(func, "unsupported", note="cbmc: " + errs[-1][:160], assumptions=assume), False
         nobody -= {"__CPROVER_assert"}
-        terminates = sorted({k.split(".")[0] for k, (st, _) in props.items() if st == "FAILURE" and
-                             k.split(".")[0] in ("exit", "_exit", "_Exit", "abort", "__assert_fail", "quick_exit")})
-        labels = [v for k, v in props.items() if "error_label" in k]
-        # property order follows source order: PL_ERR first, PL_REACH second
-        eq = labels[0] if labels else None
-        reach = labels[1] if len(labels) > 1 else None
-        if reach is None or reach[0] != "FAILURE":
-            # the end of the harness is unreachable within the bounds: any "no difference" would be vacuous
-            why = (f"every execution terminates the program ({', '.join(terminates)}) before outputs can be compared"
-                   if terminates else f"no complete execution within the unwind bound ({unwind}); raise --unwind")
-            return CbmcResult(func, "inconclusive", note=why, assumptions=assume)
+        eq = next((v for k, v in props.items() if "error_label" in k), None)
+        reach = next((v[0] for k, v in props.items() if k.startswith("pl_reach.")), None)
         if eq is None:
-            return CbmcResult(func, "inconclusive", note="no equivalence property in CBMC output", assumptions=assume)
+            return CbmcResult(func, "inconclusive", note="no equivalence property in CBMC output", assumptions=assume), False
         assume.append("inputs on which the original performs an invalid memory access or division by zero are excluded")
         ub_new = [(k, v) for k, v in props.items() if v[0] == "FAILURE" and k.startswith("pl_n_")
                   and any(w in k for w in ("pointer", "bounds", "division", "array"))]
-        ub_hit = ub_new[0][0] if ub_new else None
+        ub_hit = ub_new[0][0] if ub_new else None  # CBMC: the rewrite can fail a memory-safety check
         if eq[0] == "SUCCESS" and ub_new:
             eq = ("FAILURE", ub_new[0][1][1])
             assume.append(f"new version: {ub_new[0][0]} can fail")
-        unwound = all(s == "SUCCESS" for k, (s, _) in props.items() if "unwind" in k)
-        if eq[0] == "SUCCESS" and terminates:
-            return CbmcResult(func, "inconclusive", note="no difference found, but on some inputs a version terminates the "
-                              f"program ({', '.join(terminates)}) before outputs can be compared", assumptions=assume)
+        cut = sorted({k.split(".")[0] for k, (s, _) in props.items()
+                      if ("unwind" in k or "recursion" in k) and s != "SUCCESS"})
         if eq[0] == "SUCCESS":
             if nobody:
                 return CbmcResult(func, "unsupported", note="calls functions without a body: " + ", ".join(sorted(nobody))[:160],
-                                  assumptions=assume)
-            if unwound:
-                return CbmcResult(func, "bounded" if any("buffer" in a for a in assume) else "proven", assumptions=assume)
-            return CbmcResult(func, "bounded", assumptions=assume + [f"loops unwound at most {unwind} times"])
+                                  assumptions=assume), False
+            if reach != "FAILURE":
+                why = []
+                if "pl_halt" in cut:
+                    why.append("the original always terminates the program (exit/abort/assert)")
+                if [c for c in cut if c != "pl_halt"]:
+                    why.append(f"loops need more than {unwind} unwindings")
+                if any("buffer" in a for a in assume):
+                    why.append(f"pointer inputs need more than {elems} elements")
+                return CbmcResult(func, "inconclusive", note="vacuous: no execution of the original reaches the comparison "
+                                  f"within the modelled inputs and bounds ({'; '.join(why) or 'every input excluded'})",
+                                  assumptions=assume), True
+            if not cut:
+                return CbmcResult(func, "bounded" if any("buffer" in a for a in assume) else "proven",
+                                  assumptions=assume), False
+            if "pl_halt" in cut:
+                # some inputs make the original terminate before the comparison: those inputs are not covered
+                return CbmcResult(func, "inconclusive", note="no difference found, but on some inputs the original "
+                                  "terminates the program (exit/abort/assert) before outputs can be compared",
+                                  assumptions=assume), False
+            loops = [c for c in cut if c != "pl_halt"]
+            if loops:
+                assume.append(f"loops unwound at most {unwind} times (in {', '.join(loops)[:160]})")
+            return CbmcResult(func, "bounded", assumptions=assume), False
         if eq[0] != "FAILURE":
-            return CbmcResult(func, "inconclusive", note=f"equivalence property {eq[0]}", assumptions=assume)
+            return CbmcResult(func, "inconclusive", note=f"equivalence property {eq[0]}", assumptions=assume), False
         # counterexample: replay natively
         nbytes = _native_size(fo, fn, td, nexpr)
         data = _bytes_from_trace(eq[1], nbytes) if nbytes is not None else None
-        cex = None if data is None else _decode(po, data)
+        cex = None if data is None else _decode(po, data, elems)
         if data is None:
-            return CbmcResult(func, "inconclusive", note="counterexample could not be replayed natively", assumptions=assume)
-        diff = _native_run(old_text, new_text, defs_n, go, func, ro, po, recs, data, td, extra, flags)
+            return CbmcResult(func, "inconclusive", note="counterexample could not be replayed natively",
+                              assumptions=assume), False
+        diff = _native_run(old_text, new_text, defs_n, go, func, ro, po, recs, data, td, extra, flags, elems=elems)
+        R = lambda v, note: (CbmcResult(func, v, note=note, counterexample=cex, assumptions=assume), False)
         if diff is None:
-            return CbmcResult(func, "inconclusive", note="native replay did not build", counterexample=cex, assumptions=assume)
-        if diff == "crash" and ub_hit:
-            return CbmcResult(func, "different", note=f"the rewrite crashes natively on an input the original handles "
-                              f"({ub_hit})", counterexample=cex, assumptions=assume)
-        if diff == "crash":
-            return CbmcResult(func, "inconclusive", note="counterexample input crashes natively (undefined behaviour, e.g. NULL "
-                              "or out-of-bounds access)", counterexample=cex, assumptions=assume)
-        if diff == 0:
-            note = "CBMC counterexample not reproduced natively"
-            if nobody:
-                note += " (calls functions without a body: " + ", ".join(sorted(nobody))[:120] + ")"
-            return CbmcResult(func, "inconclusive", note=note, counterexample=cex, assumptions=assume)
-        what = [w for b, w in ((1, "return value"), (2, "pointer outputs"), (4, "globals")) if diff & b]
-        return CbmcResult(func, "different", note="differs in " + ", ".join(what), counterexample=cex, assumptions=assume)
+            return R("inconclusive", "native replay did not build")
+        if diff == "timeout":
+            return R("inconclusive", "native replay timed out")
+        if diff == "crash-new" and ub_hit:
+            return R("different", f"the rewrite crashes natively on an input the original handles ({ub_hit})")
+        if diff in ("crash-new", "crash-old"):
+            who = "the rewrite" if diff == "crash-new" else "the original"
+            return R("inconclusive", f"counterexample input crashes {who} natively (undefined behaviour, e.g. NULL or "
+                     "out-of-bounds access, or a CBMC/native semantics gap)")
+        if diff & 16:
+            return R("different", "the rewrite terminates the program (exit/abort) where the original returns")
+        if diff & 7:
+            what = [w for b, w in ((1, "return value"), (2, "pointer outputs"), (4, "globals")) if diff & b]
+            return R("different", "differs in " + ", ".join(what))
+        if diff & 8:
+            return R("inconclusive", "a pointer-valued global is modified (not comparable across versions)")
+        note = "CBMC counterexample not reproduced natively"
+        if nobody:
+            note += " (calls functions without a body: " + ", ".join(sorted(nobody))[:120] + ")"
+        return R("inconclusive", note)
 
 
 def _native_size(fo, fn, td, nexpr):
     """Total input bytes: compile a probe that prints the size expression in the old TU's type context."""
     probe = os.path.join(td, "probe.c")
-    src = open(fo).read().replace("int main(void) {", "int pl_unused_main(void) {", 1)
+    src = open(fo).read()
+    i = src.rfind("int main(void) {")  # the harness main (the program's own main may be spelled the same way)
+    src = src[:i] + "int pl_unused_main(void) {" + src[i + len("int main(void) {"):]
     open(probe, "w").write(src + f'\nint main(void){{ printf("%lu\\n", (unsigned long)({nexpr})); return 0; }}\n')
     exe = os.path.join(td, "probe")
-    r = subprocess.run([CLANG, "-w", "-std=gnu11", "-D__CPROVER_assert(a,b)=0", probe, fn, "-o", exe,
+    r = subprocess.run([CLANG, "-w", "-std=gnu11", *LENIENT, "-DPL_NATIVE", "-D__CPROVER_assert(a,b)=0", probe, fn, "-o", exe,
                         "-Wl,--unresolved-symbols=ignore-all", "-no-pie", "-lm"], capture_output=True, text=True)
     if r.returncode:
         return None
@@ -476,23 +748,73 @@ def _native_size(fo, fn, td, nexpr):
         return None
 
 
-def _native_run(old_text, new_text, defs_n, globs, func, ret, params, recs, data, td, extra, flags):
-    harness, _, _ = _harness(func, ret, params, globs, recs, native_bytes=data)
-    fo, fn = os.path.join(td, "old_nat.c"), os.path.join(td, "new_nat.c")
+def _native_build(old_text, new_text, defs_n, globs, func, ret, params, recs, td, extra, mode, data=None, cflags=(),
+                  elems=PTR_ELEMS):
+    harness, _, _ = _harness(func, ret, params, globs, recs, native_bytes=data, elems=elems)
+    fo, fn = os.path.join(td, f"old_{mode}.c"), os.path.join(td, f"new_{mode}.c")
     open(fo, "w").write("#define main pl_old_main\n" + old_text + "\n" + harness)
-    open(fn, "w").write(_new_tu(new_text, defs_n, globs))
-    exe = os.path.join(td, "nat")
-    r = subprocess.run([CLANG, "-w", "-std=gnu11", "-O0", "-DPL_NATIVE", fo, fn, *extra, "-o", exe, "-lm",
-                        "-no-pie", "-Wl,--unresolved-symbols=ignore-all"], capture_output=True, text=True)
-    if r.returncode:
+    open(fn, "w").write(_new_tu(new_text, defs_n, globs, recs))
+    exe = os.path.join(td, mode)
+    r = subprocess.run([CLANG, "-w", "-std=gnu11", *LENIENT, "-O0", f"-DPL_{mode.upper()}", *cflags, fo, fn, *extra, "-o", exe,
+                        "-lm", "-no-pie", "-Wl,--unresolved-symbols=ignore-all"], capture_output=True, text=True)
+    return None if r.returncode else exe
+
+
+def _native_run(old_text, new_text, defs_n, globs, func, ret, params, recs, data, td, extra, flags, elems=PTR_ELEMS):
+    """Difference bits of the native replay, or 'crash-old' (the original did not return), 'crash-new' (the rewrite
+    crashed after the original returned), 'timeout', None (did not build)."""
+    exe = _native_build(old_text, new_text, defs_n, globs, func, ret, params, recs, td, extra, "native", data, elems=elems)
+    if exe is None:
         return None
     try:
         out = sandbox.run([exe], capture_output=True, text=True, timeout=10)
-        if out.returncode != 0:
-            return "crash"
-        return int(out.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError, subprocess.SubprocessError):
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    except subprocess.SubprocessError:
         return None
+    lines = out.stdout.strip().splitlines()
+    phase = "pl_phase1" in lines
+    if out.returncode == 0 and phase and lines and re.fullmatch(r"-?\d+", lines[-1]):
+        return int(lines[-1])
+    if not phase:
+        return "crash-old"
+    if out.returncode >= 0:  # normal process exit after the original returned: the rewrite called exit()
+        return 16
+    return "crash-new"
+
+
+def random_compare(old_path, new_path, func, flags=(), extra=(), n=10000, seed=0, timeout=900):
+    """Native random differential test of the same harness (evidence, not a proof): n biased random inputs, each run
+    in a forked child of one sandboxed process (fresh globals per input). Inputs on which the original does not return
+    normally are skipped. Built with -fwrapv (CBMC's overflow semantics) and -fsanitize=bounds (out-of-bounds array
+    indexing traps instead of reading the other version's memory)."""
+    _typedefs().clear()
+    flags, extra = list(flags), list(extra)
+    old_text, new_text = _flatten(old_path, flags), _flatten(new_path, flags)
+    ao = _ast(old_text)
+    ro, po, go, _, _ = _summary(ao, func)
+    recs = _records(ao)
+    new_text = _unstatic(new_text, _ast(new_text), func)
+    defs_n, _ = _defined_symbols(new_text, flags)
+    with tempfile.TemporaryDirectory(prefix="pl_rand_") as td:
+        exe = _native_build(old_text, new_text, defs_n, go, func, ro, po, recs, td, extra, "random",
+                            cflags=("-fwrapv", "-fsanitize=bounds", "-fsanitize-trap=bounds"))
+        if exe is None:
+            return {"error": "random harness did not build"}
+        try:
+            out = sandbox.run([exe, str(n), str(seed)], capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return {"error": "timeout"}
+    res = {"error": None, "first": None}
+    for ln in out.stdout.splitlines():
+        if ln.startswith("runs "):
+            w = ln.split()
+            res.update({w[i]: int(w[i + 1]) for i in range(0, len(w) - 1, 2)})
+        elif ln.startswith("first "):
+            res["first"] = ln[6:]
+    if "runs" not in res:
+        res["error"] = f"no summary (exit {out.returncode})"
+    return res
 
 
 def main(argv=None):
@@ -504,9 +826,15 @@ def main(argv=None):
     ap.add_argument("-D", dest="defs", action="append", default=[])
     ap.add_argument("--extra", action="append", default=[], help="shared source linked once for both versions")
     ap.add_argument("--unwind", type=int, default=8)
+    ap.add_argument("-f", dest="flag", action="append", default=[], help="other preprocessor flag (repeatable)")
     ap.add_argument("--timeout", type=int, default=120)
+    ap.add_argument("--random", type=int, help="instead of checking: native random differential test with N inputs")
+    ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args(argv)
-    flags = [f"-I{i}" for i in a.inc] + [f"-D{d}" for d in a.defs]
+    flags = [f"-I{i}" for i in a.inc] + [f"-D{d}" for d in a.defs] + a.flag
+    if a.random:
+        print(json.dumps(random_compare(a.old, a.new, a.func, flags, a.extra, a.random, a.seed), indent=1))
+        return
     print(json.dumps(asdict(check(a.old, a.new, a.func, flags, a.extra, a.unwind, a.timeout)), indent=1))
 
 
