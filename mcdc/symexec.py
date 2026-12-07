@@ -562,14 +562,17 @@ class FuncModel:
         return self
 
     def _exec(self, node, states):
-        states = [s for s in states if not s.done]
-        if not states:
-            return []
+        # a state that has executed `break` skips every statement until its enclosing loop picks it up
+        broken = [s for s in states if s.brk and not s.done]
+        states = [s for s in states if not s.done and not s.brk]
+        return broken + self._exec1(node, states) if states else broken
+
+    def _exec1(self, node, states):
         if isinstance(node, c_ast.Compound):
             out = states
             for item in node.block_items or []:
-                live = [s for s in out if not s.done]
-                done = [s for s in out if s.done]
+                live = [s for s in out if not s.done and not s.brk]
+                done = [s for s in out if s.done or s.brk]
                 out = done + self._exec(item, live)
             return out
         if isinstance(node, c_ast.Decl) and isinstance(node.type, c_ast.PtrDecl):
