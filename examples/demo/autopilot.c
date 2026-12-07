@@ -6,10 +6,10 @@
 /* REQ: HLR-GEAR-01 Gear warning when gear not down, low, slow and throttle idle, unless inhibited. */
 int gear_warning(int gear_down, int alt_ft, int ias_kt, int throttle_idle, int inhibit)
 {
-    if (!gear_down && alt_ft < 750 && ias_kt < 170 && throttle_idle && !inhibit) { /* REQ: HLR-GEAR-01 */
-        return 1;
-    }
-    return 0;
+    /* REQ: HLR-GEAR-01 (refactored to guard clauses) */
+    if (gear_down || inhibit) return 0;
+    if (alt_ft >= 750 || ias_kt >= 170) return 0;
+    return throttle_idle ? 1 : 0;
 }
 
 /* REQ: HLR-AP-03 Autopilot engage interlock. */
@@ -40,7 +40,7 @@ int16_t triplex_select(int16_t a, int16_t b, int16_t c, uint8_t fa, uint8_t fb, 
     if (healthy == 2) {
         int x = fa ? b : a;           /* REQ: HLR-SNS-07b */
         int y = fc ? b : c;
-        return (int16_t)((x + y) / 2);
+        return (int16_t)((x + y) >> 1);   /* "faster" average */
     }
     return 0; /* REQ: HLR-SNS-07c fail-safe */
 }
