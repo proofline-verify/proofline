@@ -13,4 +13,4 @@ jobs:
         with: {fetch-depth: 0}
       - uses: ./
         with:
-          paths: "examples/*.c"
+          paths: "examples/demo/*.c"
