@@ -172,6 +172,37 @@ def _summary(ast, func):
     return ret, params, globs, statics, variadic
 
 
+OUTPUT_FNS = {"printf", "puts", "putchar", "putc", "fputc", "fputs", "fprintf", "vprintf", "vfprintf", "fwrite", "write",
+              "perror", "putchar_unlocked", "putc_unlocked", "fputc_unlocked", "dprintf", "vdprintf", "putwchar", "fputws",
+              "__printf_chk", "__fprintf_chk", "__builtin_printf", "__builtin_puts", "__builtin_putchar", "__builtin_fwrite"}
+
+
+def _output_calls(ast, func):
+    """Output functions (stdout, files) that `func` can reach through calls in this unit. CBMC models them as
+    having no observable effect, and this check compares return value, memory and globals only."""
+    graph = {}
+    for e in ast.get("inner", []):
+        if e.get("kind") == "FunctionDecl" and e.get("name"):
+            refs = graph.setdefault(e["name"], set())
+            stack = list(e.get("inner", []) or [])
+            while stack:
+                n = stack.pop()
+                d = n.get("referencedDecl") or {}
+                if n.get("kind") == "DeclRefExpr" and d.get("kind") == "FunctionDecl":
+                    refs.add(d.get("name"))
+                stack.extend(n.get("inner", []) or [])
+    seen, todo, hit = set(), [func], set()
+    while todo:
+        f = todo.pop()
+        if f in seen:
+            continue
+        seen.add(f)
+        if f in OUTPUT_FNS:
+            hit.add(f)
+        todo.extend(graph.get(f, ()))
+    return hit
+
+
 def _unstatic(text, ast, func):
     """Give the rewrite's `func` external linkage (drop `static` from its declarations): the harness lives in the
     other translation unit and must be able to call it. Linkage does not change what the function computes."""
@@ -241,6 +272,52 @@ def _defined_symbols(text, flags):
     return names, {ln.split()[-1] for ln in und.splitlines() if ln.strip()}
 
 
+_ADAPT = {}  # how the rewrite's signature is adapted to the original's (set per check by _adapt_signature)
+_INTS = {"char": 1, "short": 2, "int": 4, "long": 8, "long long": 8, "int8_t": 1, "int16_t": 2, "int32_t": 4,
+         "int64_t": 8, "short int": 2, "long int": 8, "long long int": 8}
+
+
+def _norestrict(t):
+    return re.sub(r"\s*\b(restrict|__restrict__|__restrict)\b", "", t).strip()
+
+
+def _unq(t):
+    return re.sub(r"\b(const|volatile)\b\s*", "", _norestrict(t)).strip()  # qualifiers do not change what is passed
+
+
+def _int_width(t):
+    """(width, signed) of a plain integer type name, else None."""
+    t = _unq(t)
+    signed = not t.startswith("unsigned")
+    base = re.sub(r"^(un)?signed\s*", "", t) or "int"
+    if t.startswith("u") and t.endswith("_t") and t[1:] in _INTS:
+        return _INTS[t[1:]], False
+    return (_INTS[base], signed) if base in _INTS else None
+
+
+def _adapt_signature(func, ro, po, rn, pn):
+    """Signatures must match after dropping qualifiers, except two adaptations that are stated as assumptions:
+    a return type of the same width that differs only in signedness (the returned bits are compared), and a
+    program `main` whose one version takes no parameters (it is called as a program invoked without arguments)."""
+    ad = {}
+    if func == "main" and [_unq(t) for _, t in po] != [_unq(t) for _, t in pn]:
+        if po or [_unq(t) for _, t in pn] not in (["int", "char **"], ["int", "char *[]"]):
+            raise Unsupported("signatures differ (parameters)")
+        ad["new_params"] = "int, char **"
+        ad["new_args"] = "1, pl_argv"
+        ad["assume"] = ["main is called as a program invoked without arguments (argc 1)"]
+    elif [_unq(t) for _, t in po] != [_unq(t) for _, t in pn]:
+        raise Unsupported("signatures differ (parameters)")
+    if _unq(ro) != _unq(rn):
+        wo, wn = _int_width(ro), _int_width(rn)
+        if not (wo and wn and wo[0] == wn[0]):
+            raise Unsupported(f"signatures differ (return {_unq(ro)} vs {_unq(rn)})")
+        ad["new_ret"] = _unq(rn)
+        ad.setdefault("assume", []).append(f"return types differ only in signedness ({_unq(ro)} vs {_unq(rn)}); "
+                                           "the returned bits are compared")
+    return ad
+
+
 def _harness(func, ret, params, globs, recs, native_bytes=None, elems=PTR_ELEMS):
     """Harness appended to the old TU. Inputs come from one byte array (nondet under CBMC, the counterexample
     natively), so a counterexample is replayed exactly by copying that array."""
@@ -286,13 +363,26 @@ def _harness(func, ret, params, globs, recs, native_bytes=None, elems=PTR_ELEMS)
         cmp = "if (!PL_SAME(&pl_ro, &pl_rn, sizeof pl_ro)) pl_diff |= 1;"
     else:
         raise Unsupported(f"return type not modelled: {ret}")
+    if _ADAPT:
+        nret = _ADAPT.get("new_ret", ret)
+        nparams = _ADAPT.get("new_params") or ", ".join(t for _, t in params) or "void"
+        newdecl = f"{nret} pl_n_{func}({nparams});"
+        if "new_args" in _ADAPT:
+            newdecl += ' static char pl_arg0[] = "prog"; static char *pl_argv[] = { pl_arg0, 0 };'
+            an = _ADAPT["new_args"]
+            call_n = call_n.replace(f"pl_n_{func}()", f"pl_n_{func}({an})")
+        if "new_ret" in _ADAPT:
+            call_n = call_n.replace(f"= pl_n_{func}(", f"= ({ret}) pl_n_{func}(")
+        assume = assume + _ADAPT.get("assume", [])
+    else:
+        newdecl = f"extern __typeof__({fo}) pl_n_{func};"
     nbytes = " + ".join(sizes) or "1"
     src = f"""
 #undef main
 void *memcpy(void *, const void *, unsigned long); int memcmp(const void *, const void *, unsigned long);
 {PL_SAME_DEF}
-int printf(const char *, ...); int fflush(void *);
-extern __typeof__({fo}) pl_n_{func};
+int printf(const char *, ...); int fflush(); /* unprototyped: compatible with <stdio.h> */
+{newdecl}
 {''.join(f'int pl_geq_{g}(void); void *pl_oslot_{g}(void);' for g in gl)}
 {''.join(f'void pl_gsnap_{g}(void); int pl_gsame_{g}(void);' for g in gp)}
 void pl_reach(void);
@@ -596,9 +686,10 @@ def _check(old_path, new_path, func, flags, extra, unwind, timeout, escalate=Tru
     rn, pn, gn, sn, vn = _summary(an, func)
     if vo or vn:
         raise Unsupported("variadic function")
-    unq = lambda t: re.sub(r"\b(const|volatile)\b\s*", "", t).strip()  # qualifiers do not change what is passed
-    if [unq(t) for _, t in po] != [unq(t) for _, t in pn] or unq(ro) != unq(rn):
-        raise Unsupported("signatures differ")
+    po = [(n, _norestrict(t)) for n, t in po]
+    pn = [(n, _norestrict(t)) for n, t in pn]
+    _ADAPT.clear()
+    _ADAPT.update(_adapt_signature(func, ro, po, rn, pn))
     if sorted(go) != sorted(gn):
         raise Unsupported("the two versions define different globals")
     recs = _records(ao)
@@ -624,6 +715,12 @@ def _check(old_path, new_path, func, flags, extra, unwind, timeout, escalate=Tru
         # retry with larger bounds when the first result is vacuous or bounded (by loops or by pointer buffer size)
         retry = vacuous or (r.verdict == "bounded" and any(a.startswith("loops unwound") or "points to a buffer" in a
                                                             for a in r.assumptions))
+    outs = sorted(_output_calls(ao, func) | _output_calls(an, func))
+    if outs and res is not None and res.verdict in ("proven", "bounded"):
+        # output is not compared: "proven" would state more than was shown
+        res.note = (f"was {res.verdict} for return value, memory and globals, but the function writes output "
+                    f"({', '.join(outs[:4])}), which is not compared")
+        res.verdict = "inconclusive"
     return res
 
 
@@ -699,7 +796,12 @@ def _attempt(func, old_text, new_text, old_cb, new_cb, defs_n, ro, po, go, stati
         if eq[0] != "FAILURE":
             return CbmcResult(func, "inconclusive", note=f"equivalence property {eq[0]}", assumptions=assume), False
         # counterexample: replay natively
-        nbytes = _native_size(fo, fn, td, nexpr)
+        # size probe in the clang view (the gcc-preprocessed view CBMC reads may carry gcc-only attributes)
+        hz, _, _ = _harness(func, ro, po, go, recs, native_bytes=None, elems=elems)
+        fzo, fzn = os.path.join(td, "old_sz.c"), os.path.join(td, "new_sz.c")
+        open(fzo, "w").write("#define main pl_old_main\n" + old_text + "\n" + hz)
+        open(fzn, "w").write(_new_tu(new_text, defs_n, go, recs))
+        nbytes = _native_size(fzo, fzn, td, nexpr)
         data = _bytes_from_trace(eq[1], nbytes) if nbytes is not None else None
         cex = None if data is None else _decode(po, data, elems)
         if data is None:
@@ -793,8 +895,13 @@ def random_compare(old_path, new_path, func, flags=(), extra=(), n=10000, seed=0
     old_text, new_text = _flatten(old_path, flags), _flatten(new_path, flags)
     ao = _ast(old_text)
     ro, po, go, _, _ = _summary(ao, func)
+    an = _ast(new_text)
+    rn, pn, _, _, _ = _summary(an, func)
+    po = [(n, _norestrict(t)) for n, t in po]
+    _ADAPT.clear()
+    _ADAPT.update(_adapt_signature(func, ro, po, rn, [(n, _norestrict(t)) for n, t in pn]))
     recs = _records(ao)
-    new_text = _unstatic(new_text, _ast(new_text), func)
+    new_text = _unstatic(new_text, an, func)
     defs_n, _ = _defined_symbols(new_text, flags)
     with tempfile.TemporaryDirectory(prefix="pl_rand_") as td:
         exe = _native_build(old_text, new_text, defs_n, go, func, ro, po, recs, td, extra, "random",

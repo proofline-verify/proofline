@@ -87,7 +87,7 @@ python3 -m pytest -q tests
 - **External benchmark (public data):** 2,976 C functions rewritten by an LLM (SK2Decompile outputs on Bringup-Bench,
   both MIT/Apache-licensed). The checker confirmed 90 behaviour changes by running both versions; **20 of them pass the
   programs' own tests** (e.g. a `switch` that lost a `break`, an edge case returning `EOF` instead of `' '`, a read one past
-  a buffer window). 53 pairs were proven equivalent, 120 equivalent within stated bounds, 249 inconclusive, and 2,464 not
+  a buffer window). 61 pairs were proven equivalent, 112 equivalent within stated bounds, 358 inconclusive, and 2,355 not
   analysed (most because the rewrite does not compile). On 20 proven pairs, 10,000 native random inputs each found no
   difference. Details and reproduction: `out/equiv_external_hybrid.md` in the project HQ; benchmark harness `mcdc/equiv_external.py`.
 - `examples/flight_logic.c`: 32 generated tests reach 26/28 clang MC/DC pairs; both remaining gaps proven (one is a real
@@ -99,7 +99,11 @@ python3 -m pytest -q tests
 ## Honest limits (v0.1)
 Equivalence: the CBMC path handles much more C than the list below, but proofs over pointer inputs and loops are
 `bounded`. CBMC semantics apply: signed overflow wraps, and functions without a body in the analysed sources make a
-result `unsupported`. Only functions with the same signature in both versions are compared.
+result `unsupported`. Only functions with the same signature in both versions are compared, ignoring
+`const`/`volatile`/`restrict`; a return type that changes only signedness at the same width, and a `main` that gains
+`(argc, argv)`, are compared with that adaptation listed as an assumption. Output written by the function itself
+(`printf`, `fwrite`, ...) is not compared, so such a function is never reported `proven` or `bounded`: at best
+`inconclusive`, with the reason.
 
 MC/DC engine C subset: int/unsigned/short/char/bool/stdint/enum params and locals, arithmetic and bitwise ops, if/else, ternary,
 bounded loops, early return, and pointer-to-struct / pointer-to-scalar params (NULL-or-valid objects; generated vectors
