@@ -19,6 +19,9 @@ inputs:
   fail-on:
     description: "'different' fails the check on a confirmed behaviour change; 'none' only reports"
     default: different
+  timeout:
+    description: "Seconds per function for the CBMC backend; a timeout is reported as inconclusive, never as a pass"
+    default: "300"
   comment:
     description: "Post the report as a pull request comment (needs pull-requests write permission)"
     default: "true"
@@ -42,13 +45,14 @@ runs:
         PL_PATHS: ${{ inputs.paths }}
         PL_CFLAGS: ${{ inputs.cflags }}
         PL_FAIL: ${{ inputs.fail-on }}
+        PL_TIMEOUT: ${{ inputs.timeout }}
         PL_ACTION: ${{ github.action_path }}
       run: |
         if [ -z "$PL_BASE" ]; then PL_BASE=$(git rev-parse "$PL_HEAD~1"); fi
         args=(); for p in $PL_PATHS; do args+=(--paths "$p"); done
         set +e
         PYTHONPATH="$PL_ACTION" python -m mcdc.diffcheck --repo . --base "$PL_BASE" --head "$PL_HEAD" "${args[@]}" $PL_CFLAGS \
-          --md "$RUNNER_TEMP/proofline.md" --fail-on "$PL_FAIL"
+          --md "$RUNNER_TEMP/proofline.md" --fail-on "$PL_FAIL" --timeout "$PL_TIMEOUT"
         rc=$?
         set -e
         cat "$RUNNER_TEMP/proofline.md" >> "$GITHUB_STEP_SUMMARY"

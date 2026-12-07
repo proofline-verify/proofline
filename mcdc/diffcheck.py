@@ -67,7 +67,7 @@ def _functions(text):
     return out
 
 
-def run(repo, base, head, paths=None, includes=(), defines=(), unroll=8, cbmc_timeout=120):
+def run(repo, base, head, paths=None, includes=(), defines=(), unroll=8, cbmc_timeout=300):
     try:  # compare against the merge base, so changes that landed on the base branch meanwhile are not attributed
         base = _git(repo, "merge-base", base, head).strip() or base
     except subprocess.CalledProcessError:
@@ -162,11 +162,12 @@ def main(argv=None):
     ap.add_argument("-I", dest="inc", action="append", default=[])
     ap.add_argument("-D", dest="defs", action="append", default=[])
     ap.add_argument("--unroll", type=int, default=8)
+    ap.add_argument("--timeout", type=int, default=300, help="seconds per function for the CBMC backend")
     ap.add_argument("--md")
     ap.add_argument("--json")
     ap.add_argument("--fail-on", choices=["different", "none"], default="different")
     a = ap.parse_args(argv)
-    rows = run(a.repo, a.base, a.head, a.paths, a.inc, a.defs, a.unroll)
+    rows = run(a.repo, a.base, a.head, a.paths, a.inc, a.defs, a.unroll, a.timeout)
     md = to_md(rows, a.base, a.head)
     if a.md:
         with open(a.md, "a") as fh:
