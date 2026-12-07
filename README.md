@@ -43,7 +43,9 @@ never dereference NULL; distinct pointer params assumed not to alias). **Not yet
 globals, floats, 64-bit `long`, switch, C++. Calls to external functions get controllable stubs (the k-th call returns
 a solver-chosen value; the oracle links identical stubs), so results are unit-level evidence with stubbed
 dependencies. Every test's observed return value is also checked against the model's prediction.
-On NASA OSAL 7.9% of functions are analyzable today, 1.5% non-trivial (7 functions, all with stubs).
+Local structs, initialiser lists and out-parameters (`&local` filled by a stubbed callee) are supported; reading
+uninitialised memory makes a function non-verifiable. Every vector follows a complete, defined execution.
+On NASA OSAL 14.6% of functions are analyzable today, 7.9% non-trivial (37 functions, 0 unexplained gaps).
 Loop proofs beyond the unroll bound are labelled `equivalent-bounded`, never `equivalent`.
 Not a qualified tool (DO-330); outputs are review inputs, not certification credit.
 

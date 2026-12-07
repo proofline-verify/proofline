@@ -82,6 +82,11 @@ def solve(fm: FuncModel, timeout_ms: int = 15000) -> Result:
     inputs = list(syms.values())
     names = [str(s) for s in inputs]
     base = z3.And(*fm.assumptions) if fm.assumptions else z3.BoolVal(True)
+    # every vector must follow one complete, defined execution: paths that would dereference NULL (or otherwise
+    # hit undefined behaviour the model prunes) were dropped from fm.finals, so this keeps vectors off them
+    finals = getattr(fm, "finals", None)
+    if finals:
+        base = z3.And(base, z3.Or(*[st.pc for st in finals]))
     tests: list[dict] = []
     objectives: list[Objective] = []
 

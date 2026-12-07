@@ -46,6 +46,8 @@ class Val:
     e: z3.BitVecRef
     signed: bool = True
     obj: str | None = None  # set for a pointer to a modelled object (param name); e is 0 iff NULL
+    uninit: bool = False    # value of a variable never written: reading it is undefined (counts as a stub)
+    sval: bool = False      # the variable IS a struct object (obj names it); usable only via members or &
 
 
 @dataclass
@@ -97,6 +99,7 @@ class FuncModel:
         self.extra: list[Param] = []      # object-field inputs reached through pointer params (created lazily)
         self.objs: dict[str, dict] = {}   # pointer param name -> {"kind": "struct"|"scalar", "node", "null", "ctext"}
         self._initial: dict[str, Val] = {}
+        self.vartypes: dict[str, tuple] = {}
         self.calls: dict[str, dict] = {}  # external callee -> {"ret": (bits, signed, ctype) | None, "max": n, "sig": C text}
         self._leaf_derefs = None
         self.name = func.decl.name
@@ -156,6 +159,7 @@ class FuncModel:
                 else:
                     self.assumptions.append(z3.ULE(sym, (1 << bits) - 1))
             self.params.append(Param(p.name, tn, bits, signed, sym))
+            self.vartypes[p.name] = (bits, signed, tn)
 
     def _build_ptr_param(self, p):
         """Pointer param -> NULL-or-valid object. Object fields become inputs lazily (on first read)."""
@@ -228,6 +232,8 @@ class FuncModel:
                 raise Unsupported("member of non-modelled struct")
             k, obj, path = inner
             return f"{k}.{n.field.name}", obj, path + [n.field.name]
+        if isinstance(n, c_ast.ID) and n.name in s.env and s.env[n.name].sval:
+            return f"{s.env[n.name].obj}->", s.env[n.name].obj, []
         if isinstance(n, c_ast.UnaryOp) and n.op == "*":
             base = self._ptr_of(n.expr, s)
             if self.objs[base]["kind"] == "struct":
@@ -248,6 +254,27 @@ class FuncModel:
         key = self._norm(key, obj, path)
         if key in s.env:
             return s.env[key]
+        st = s.env.get(f"{obj}#st")
+        if st is not None:
+            bits, signed, ct = self._field_info(obj, path)
+            if st == "zero":
+                return Val(z3.BitVecVal(0, BV), signed)
+            if st == "uninit":
+                self.stubs += 1  # read of uninitialised memory: undefined, never "verified"
+                return Val(z3.BitVec(f"uninit_{key}", BV), signed)
+            _, g, k, i = st  # last written by the k-th call to g through argument i
+            nm = f"stub_{g}__{k}__a{i}__" + "__".join(path)
+            outs = self.calls[g]["outs"].setdefault(i, {"kind": "obj", "type": self.objs[obj]["tname"], "paths": {}})
+            if outs.get("kind") != "obj" or outs.get("type") != self.objs[obj]["tname"]:
+                raise Unsupported(f"callee {g} argument {i} used with different object types")
+            outs["paths"][tuple(path)] = ct
+            ck = f"{key}@{g}#{k}#{i}"
+            if ck not in self._initial:
+                sym = z3.BitVec(nm, BV)
+                self.assumptions += _range(sym, bits, signed)
+                self.extra.append(Param(nm, ct, bits, signed, sym))
+                self._initial[ck] = Val(sym, signed)
+            return self._initial[ck]
         if key not in self._initial:
             bits, signed, ct = self._field_info(obj, path)
             nm = f"{obj}__f__" + "__".join(path) if path else f"{obj}__v"
@@ -259,6 +286,8 @@ class FuncModel:
 
     def _deref_ok(self, obj, s):
         """Dereferencing NULL is undefined: keep only executions where obj is non-NULL."""
+        if self.objs[obj]["null"] is None:  # local object: its address is never NULL
+            return [s]
         if self._leaf_derefs is not None:
             self._leaf_derefs.add(obj)
             return [s]
@@ -297,12 +326,16 @@ class FuncModel:
             states = self._eval(eff[0], s)
         info = self.calls.get(nm)
         if info is None:
-            info = self.calls[nm] = {"ret": self._callee_ret(nm), "max": 0, "sig": self._callee_sig(nm)}
+            info = self.calls[nm] = {"ret": self._callee_ret(nm), "max": 0, "sig": self._callee_sig(nm), "outs": {}}
+        writable = self._writable_params(nm)
         out = []
         for st, _ in states:
             k = st.ncalls.get(nm, 0)
             st.ncalls = {**st.ncalls, nm: k + 1}
             info["max"] = max(info["max"], k + 1)
+            for i, a in enumerate(args):
+                if i in writable:
+                    self._havoc(nm, k, i, a, st)
             if info["ret"] is None:
                 out.append((st, Val(z3.BitVecVal(0, BV))))
                 continue
@@ -315,6 +348,54 @@ class FuncModel:
                 self._initial[key] = Val(sym, signed)
             out.append((st, self._initial[key]))
         return out
+
+    def _writable_params(self, nm):
+        """Indices of the callee's parameters through which it may write: non-const pointers."""
+        d = self._callee_decl(nm)
+        out = set()
+        for i, p in enumerate(d.type.args.params if d.type.args else []):
+            t = getattr(p, "type", None)
+            if isinstance(t, c_ast.PtrDecl) and "const" not in getattr(t.type, "quals", []):
+                out.add(i)
+        return out
+
+    def _havoc(self, g, k, i, a, st):
+        """Argument i of the k-th call to g may be written by the callee: local struct objects, address-taken
+        scalars and modelled members get new, solver-chosen contents (the harness stub writes the same values)."""
+        obj = None
+        if isinstance(a, c_ast.UnaryOp) and a.op == "&" and isinstance(a.expr, c_ast.ID) and a.expr.name in st.env \
+                and st.env[a.expr.name].sval:
+            obj = st.env[a.expr.name].obj
+        elif isinstance(a, c_ast.ID) and a.name in st.env and st.env[a.name].obj and self.objs[st.env[a.name].obj].get("local"):
+            obj = st.env[a.name].obj
+        if obj is not None:
+            for key in [x for x in st.env if x.startswith(f"{obj}->")]:
+                del st.env[key]
+            st.env[f"{obj}#st"] = ("call", g, k, i)
+            return
+        target = None
+        if isinstance(a, c_ast.UnaryOp) and a.op == "&":
+            if isinstance(a.expr, c_ast.ID) and a.expr.name in self.vartypes and a.expr.name in st.env \
+                    and not st.env[a.expr.name].obj:
+                bits, signed, ct = self.vartypes[a.expr.name]
+                target = a.expr.name
+            elif isinstance(a.expr, c_ast.StructRef):
+                key, o, path = self._key(a.expr, st)
+                bits, signed, ct = self._field_info(o, path)
+                target = self._norm(key, o, path)
+        if target is None:
+            return  # pointer to something unmodelled (or a param object): the stub does not write through it
+        prev = self.calls[g]["outs"].setdefault(i, {"kind": "scalar", "type": ct})
+        if prev != {"kind": "scalar", "type": ct}:
+            raise Unsupported(f"callee {g} argument {i} used with different object types")
+        nm = f"stub_{g}__{k}__a{i}"
+        ck = f"{nm}#"
+        if ck not in self._initial:
+            sym = z3.BitVec(nm, BV)
+            self.assumptions += _range(sym, bits, signed)
+            self.extra.append(Param(nm, ct, bits, signed, sym))
+            self._initial[ck] = Val(sym, signed)
+        st.env[target] = self._initial[ck]
 
     def _callee_decl(self, nm):
         d = self.types.funcdecls.get(nm)
@@ -338,11 +419,13 @@ class FuncModel:
         d.funcspec = []
         ps = d.type.args.params if d.type.args else []
         for i, p in enumerate(ps):
-            if isinstance(p, c_ast.Typename):
-                if isinstance(p.type, c_ast.TypeDecl) and getattr(p.type.type, "names", None) == ["void"]:
-                    continue
-                _set_declname(p.type, f"pl_a{i}")
-                ps[i] = c_ast.Decl(f"pl_a{i}", p.quals, [], [], [], p.type, None, None)
+            if isinstance(p, c_ast.EllipsisParam):
+                continue
+            if isinstance(p, c_ast.Typename) and isinstance(p.type, c_ast.TypeDecl) \
+                    and getattr(p.type.type, "names", None) == ["void"]:
+                continue
+            _set_declname(p.type, f"pl_a{i}")
+            ps[i] = c_ast.Decl(f"pl_a{i}", p.quals, [], [], [], p.type, None, None)
         return self._gen.visit(d)
 
     def stub_prelude(self) -> str:
@@ -352,16 +435,37 @@ class FuncModel:
         """callee -> C definition of its stub (sequence-driven returns, no other effect)."""
         out = {}
         for nm, info in self.calls.items():
-            body = "" if info["ret"] is None else \
-                f" if (pl_n_{nm} < pl_len_{nm}) return ({info['ret'][2]})pl_seq_{nm}[pl_n_{nm}++]; return 0;"
-            out[nm] = f"static long long *pl_seq_{nm}; static int pl_len_{nm}, pl_n_{nm};\n{info['sig']}\n{{{body}}}"
+            decls = [f"static long long *pl_seq_{nm}; static int pl_len_{nm}, pl_n_{nm};"]
+            writes = []
+            for i, o in sorted(info["outs"].items()):
+                if o["kind"] == "scalar":
+                    arr = f"pl_o_{nm}_{i}"
+                    decls.append(f"static long long *{arr};")
+                    writes.append(f"if (pl_a{i}) *({o['type']} *)pl_a{i} = ({o['type']}){arr}[pl_k];")
+                else:
+                    for path, ct in sorted(o["paths"].items()):
+                        arr = f"pl_o_{nm}_{i}_" + "_".join(path)
+                        decls.append(f"static long long *{arr};")
+                        writes.append(f"if (pl_a{i}) (({o['type']} *)pl_a{i})->{'.'.join(path)} = ({ct}){arr}[pl_k];")
+            ret = "" if info["ret"] is None else f" return pl_k < pl_len_{nm} ? ({info['ret'][2]})pl_seq_{nm}[pl_k] : 0;"
+            body = f" int pl_k = pl_n_{nm}++; if (pl_k < pl_len_{nm}) {{ {' '.join(writes)} }}{ret}"
+            out[nm] = "\n".join(decls) + f"\n{info['sig']}\n{{{body}}}"
         return out
 
     def stub_setup(self, test: dict) -> list:
         lines = []
+
+        def arr(name, syms):
+            return f"{name} = (long long[]){{{', '.join(f'({test.get(x, 0)})' for x in syms) or '0'}}};"
         for nm, info in self.calls.items():
-            vals = [test.get(f"stub_{nm}__{k}", 0) for k in range(info["max"])] or [0]
-            lines.append(f"pl_seq_{nm} = (long long[]){{{', '.join(f'({v})' for v in vals)}}}; pl_len_{nm} = {len(vals)}; pl_n_{nm} = 0;")
+            n = max(info["max"], 1)
+            lines.append(arr(f"pl_seq_{nm}", [f"stub_{nm}__{k}" for k in range(n)]) + f" pl_len_{nm} = {info['max']}; pl_n_{nm} = 0;")
+            for i, o in sorted(info["outs"].items()):
+                if o["kind"] == "scalar":
+                    lines.append(arr(f"pl_o_{nm}_{i}", [f"stub_{nm}__{k}__a{i}" for k in range(n)]))
+                else:
+                    for path in sorted(o["paths"]):
+                        lines.append(arr(f"pl_o_{nm}_{i}_" + "_".join(path), [f"stub_{nm}__{k}__a{i}__" + "__".join(path) for k in range(n)]))
         return lines
 
     def predict(self, test: dict):
@@ -479,15 +583,17 @@ class FuncModel:
                     s2.env[node.name] = Val(v.e, False, v.obj)
                     out.append(s2)
             return out
+        if isinstance(node, c_ast.Decl) and isinstance(node.type, c_ast.TypeDecl) \
+                and self.types.struct_of(node.type.type) is not None:
+            return self._decl_struct(node, states)
         if isinstance(node, c_ast.Decl):
             out = []
             for s in states:
                 tn = self._typename(node.type)
                 bits, signed = self._tinfo(tn)
+                self.vartypes[node.name] = (bits, signed, tn)
                 if node.init is None:
-                    self.stubs += 1
-                    v = Val(z3.BitVec(f"uninit_{node.name}_{self.stubs}", BV), signed)
-                    s.env[node.name] = v
+                    s.env[node.name] = Val(z3.BitVec(f"uninit_{node.name}", BV), signed, uninit=True)
                     out.append(s)
                 else:
                     for s2, v in self._eval(node.init, s):
@@ -532,6 +638,64 @@ class FuncModel:
         for s in states:
             out += [s2 for s2, _ in self._eval(node, s)]
         return out
+
+    def _decl_struct(self, node, states):
+        """Local struct object: members live in the state as '<obj>->a.b'; '#st' says what unwritten members hold."""
+        import copy
+        snode = self.types.struct_of(node.type.type)
+        line = node.coord.line if node.coord else 0
+        obj = f"{node.name}__L{line}"
+        if obj not in self.objs:
+            td = copy.deepcopy(node.type)
+            td.quals = [q for q in td.quals if q not in ("const", "volatile")]
+            td.declname = None
+            self.objs[obj] = {"kind": "struct", "node": snode, "null": None, "local": True,
+                              "tname": self._gen._generate_type(td).strip()}
+        out = []
+        for s in states:
+            for k in [k for k in s.env if k.startswith(f"{obj}->")]:
+                del s.env[k]
+            s.env[node.name] = Val(z3.BitVecVal(1, BV), False, obj=obj, sval=True)
+            if node.init is None:
+                s.env[f"{obj}#st"] = "uninit"
+                out.append(s)
+                continue
+            if not isinstance(node.init, c_ast.InitList):
+                raise Unsupported("struct value initialiser (copy)")
+            s.env[f"{obj}#st"] = "zero"
+            out += self._init_list(node.init, obj, snode, [], [s])
+        return out
+
+    def _init_list(self, il, obj, snode, prefix, states):
+        fields = [d for d in (snode.decls or [])]
+        pos = 0
+        for e in il.exprs:
+            if isinstance(e, c_ast.NamedInitializer):
+                if len(e.name) != 1 or not isinstance(e.name[0], c_ast.ID):
+                    raise Unsupported("designated initialiser form")
+                pos = next((i for i, d in enumerate(fields) if d.name == e.name[0].name), None)
+                if pos is None:
+                    raise Unsupported("unknown member in initialiser")
+                e = e.expr
+            if pos >= len(fields):
+                raise Unsupported("too many initialisers")
+            d = fields[pos]
+            path = prefix + [d.name]
+            pos += 1
+            if isinstance(e, c_ast.InitList):
+                sub = self.types.struct_of(d.type.type) if isinstance(d.type, c_ast.TypeDecl) else None
+                if sub is None:
+                    raise Unsupported("array/aggregate member initialiser")
+                states = self._init_list(e, obj, sub, path, states)
+                continue
+            bits, signed, _ = self._field_info(obj, path)
+            nxt = []
+            for s in states:
+                for s2, v in self._eval(e, s):
+                    s2.env[f"{obj}->" + ".".join(path)] = Val(_trunc(v.e, bits, signed), signed)
+                    nxt.append(s2)
+            states = nxt
+        return states
 
     def _loop(self, node, states):
         kind = {c_ast.While: "while", c_ast.For: "for", c_ast.DoWhile: "do"}[type(node)]
@@ -592,7 +756,8 @@ class FuncModel:
         if any(derefs):
             # a leaf that dereferences p is only defined where p != NULL whenever C evaluates that leaf
             ev = tree_evaluated(d.tree.t, vals)
-            need = [z3.Implies(ev[k], self.objs[o]["null"] == 0) for k, ds in enumerate(derefs) for o in ds]
+            need = [z3.Implies(ev[k], self.objs[o]["null"] == 0) for k, ds in enumerate(derefs) for o in ds
+                    if self.objs[o]["null"] is not None]
             if prev is not None:
                 prev.update(o for ds in derefs for o in ds)
             s = s.fork(z3.And(*need))
@@ -619,7 +784,12 @@ class FuncModel:
                 return [(s, Val(z3.BitVecVal(self.types.enum_consts[n.name], BV)))]
             if n.name not in s.env:
                 raise Unsupported(f"unknown identifier {n.name}")
-            return [(s, s.env[n.name])]
+            v = s.env[n.name]
+            if v.sval:
+                raise Unsupported("struct value used as a whole")
+            if v.uninit:
+                self.stubs += 1  # read of an uninitialised variable: undefined, never "verified"
+            return [(s, v)]
         if isinstance(n, (c_ast.StructRef,)) or (isinstance(n, c_ast.UnaryOp) and n.op == "*"):
             key, obj, path = self._key(n, s)
             return [(st, self._read(key, obj, path, st)) for st in self._deref_ok(obj, s)]
@@ -639,6 +809,10 @@ class FuncModel:
         if isinstance(n, c_ast.UnaryOp):
             if n.op in ("p++", "p--", "++", "--"):
                 return self._assign(n.expr, c_ast.BinaryOp("+" if "+" in n.op else "-", n.expr, c_ast.Constant("int", "1")), s, post=n.op.startswith("p"))
+            if n.op == "&":
+                if isinstance(n.expr, c_ast.ID) and n.expr.name in s.env and s.env[n.expr.name].sval:
+                    return [(s, Val(z3.BitVecVal(1, BV), False, obj=s.env[n.expr.name].obj))]
+                raise Unsupported("address-of (other than a local struct)")
             out = []
             for s2, v in self._eval(n.expr, s):
                 if n.op == "!":

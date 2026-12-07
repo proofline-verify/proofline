@@ -45,7 +45,7 @@ def analyze(path: str, baseline: int = 0, unroll: int = 4) -> dict:
 def _verify(path, report, baseline):
     calls, rcalls = [], []
     for fn in report["functions"]:
-        if any(ct == "stub" for _, ct in fn["params"]):
+        if fn["stubs"] or any(ct == "stub" for _, ct in fn["params"]):
             fn["oracle_note"] = "contains stubbed calls/uninitialised reads: not executable without stubs"
             continue
         for args, setup in zip(fn["call_args"], fn["stub_setup"]):
