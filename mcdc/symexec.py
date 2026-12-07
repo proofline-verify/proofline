@@ -97,6 +97,7 @@ class FuncModel:
         self.extra: list[Param] = []      # object-field inputs reached through pointer params (created lazily)
         self.objs: dict[str, dict] = {}   # pointer param name -> {"kind": "struct"|"scalar", "node", "null", "ctext"}
         self._initial: dict[str, Val] = {}
+        self.calls: dict[str, dict] = {}  # external callee -> {"ret": (bits, signed, ctype) | None, "max": n, "sig": C text}
         self._leaf_derefs = None
         self.name = func.decl.name
         self.src_lines = src_lines
@@ -267,6 +268,122 @@ class FuncModel:
         sol.set("timeout", 2000)
         sol.add(st.pc)
         return [] if sol.check() == z3.unsat else [st]
+
+    RESERVED = {"printf", "main"}  # used by the harness itself
+
+    def _call(self, n, s):
+        """Call to an external function -> controllable stub: the k-th call to g returns input stub_g__k and has no
+        other effect. The oracle harness links a generated stub with exactly these semantics, so the evidence is
+        unit-level MC/DC with stubbed dependencies (the usual DO-178C low-level test setup)."""
+        if not isinstance(n.name, c_ast.ID):
+            raise Unsupported("call through function pointer")
+        nm = n.name.name
+        args = n.args.exprs if n.args else []
+        if nm == "__builtin_expect" and args:
+            return self._eval(args[0], s)
+        if nm in self.types.defined:
+            raise Unsupported("call to function defined in the same file (stub/inline not yet supported)")
+        if nm in self.RESERVED or nm.startswith("__builtin"):
+            raise Unsupported(f"call to {nm}")
+        if nm in NORETURN:
+            raise Unsupported("call to a no-return function (a returning stub would change control flow)")
+        # arguments are only evaluated for their side effects (nested calls, assignments); C leaves the order
+        # between arguments unspecified, so at most one argument may have side effects
+        eff = [a for a in args if _has_effects(a)]
+        if len(eff) > 1:
+            raise Unsupported("side effects in several call arguments (unspecified order)")
+        states = [(s, None)]
+        if eff:
+            states = self._eval(eff[0], s)
+        info = self.calls.get(nm)
+        if info is None:
+            info = self.calls[nm] = {"ret": self._callee_ret(nm), "max": 0, "sig": self._callee_sig(nm)}
+        out = []
+        for st, _ in states:
+            k = st.ncalls.get(nm, 0)
+            st.ncalls = {**st.ncalls, nm: k + 1}
+            info["max"] = max(info["max"], k + 1)
+            if info["ret"] is None:
+                out.append((st, Val(z3.BitVecVal(0, BV))))
+                continue
+            bits, signed, ct = info["ret"]
+            key = f"stub_{nm}__{k}"
+            if key not in self._initial:
+                sym = z3.BitVec(key, BV)
+                self.assumptions += _range(sym, bits, signed)
+                self.extra.append(Param(key, ct, bits, signed, sym))
+                self._initial[key] = Val(sym, signed)
+            out.append((st, self._initial[key]))
+        return out
+
+    def _callee_decl(self, nm):
+        d = self.types.funcdecls.get(nm)
+        if d is None:
+            raise Unsupported(f"call to undeclared function {nm}")
+        return d
+
+    def _callee_ret(self, nm):
+        rt = self._callee_decl(nm).type.type
+        if isinstance(rt, c_ast.TypeDecl) and isinstance(rt.type, c_ast.IdentifierType) and rt.type.names == ["void"]:
+            return None
+        if not isinstance(rt, c_ast.TypeDecl):
+            raise Unsupported(f"callee {nm} returns {type(rt).__name__}")
+        tn = self._typename(rt)
+        return (*self._tinfo(tn), tn)
+
+    def _callee_sig(self, nm):
+        import copy
+        d = copy.deepcopy(self._callee_decl(nm))
+        d.storage = [x for x in d.storage if x not in ("extern", "static")]
+        d.funcspec = []
+        ps = d.type.args.params if d.type.args else []
+        for i, p in enumerate(ps):
+            if isinstance(p, c_ast.Typename):
+                if isinstance(p.type, c_ast.TypeDecl) and getattr(p.type.type, "names", None) == ["void"]:
+                    continue
+                _set_declname(p.type, f"pl_a{i}")
+                ps[i] = c_ast.Decl(f"pl_a{i}", p.quals, [], [], [], p.type, None, None)
+        return self._gen.visit(d)
+
+    def stub_prelude(self) -> str:
+        return "\n".join(self.stub_defs().values())
+
+    def stub_defs(self) -> dict:
+        """callee -> C definition of its stub (sequence-driven returns, no other effect)."""
+        out = {}
+        for nm, info in self.calls.items():
+            body = "" if info["ret"] is None else \
+                f" if (pl_n_{nm} < pl_len_{nm}) return ({info['ret'][2]})pl_seq_{nm}[pl_n_{nm}++]; return 0;"
+            out[nm] = f"static long long *pl_seq_{nm}; static int pl_len_{nm}, pl_n_{nm};\n{info['sig']}\n{{{body}}}"
+        return out
+
+    def stub_setup(self, test: dict) -> list:
+        lines = []
+        for nm, info in self.calls.items():
+            vals = [test.get(f"stub_{nm}__{k}", 0) for k in range(info["max"])] or [0]
+            lines.append(f"pl_seq_{nm} = (long long[]){{{', '.join(f'({v})' for v in vals)}}}; pl_len_{nm} = {len(vals)}; pl_n_{nm} = 0;")
+        return lines
+
+    def predict(self, test: dict):
+        """Model-predicted return value for a test vector (None if void or not determined). Compared with the
+        observed value from the clang-compiled run: a mismatch means the model is wrong for this function."""
+        ins = [(p.sym, z3.BitVecVal(test.get(str(p.sym), 0) & 0xFFFFFFFF, BV)) for p in self.params + self.extra]
+        for st in self.finals:
+            if st.ret is None:
+                continue
+            if z3.is_true(z3.simplify(z3.substitute(st.pc, *ins))):
+                v = z3.simplify(z3.substitute(st.ret.e, *ins))
+                if not z3.is_bv_value(v):
+                    return None
+                v = v.as_long()
+                return v - (1 << 32) if v >= (1 << 31) and self.ret_signed() else v
+        return None
+
+    def ret_signed(self):
+        try:
+            return self._tinfo(self.ret_type)[1]
+        except Unsupported:
+            return True
 
     def call_args(self, test: dict) -> list:
         """C arguments for one test vector: ints for scalars, {setup, expr} for pointer params."""
@@ -459,6 +576,9 @@ class FuncModel:
         """Evaluate a decision's leaves (no short-circuit side effects assumed) and record."""
         vals, derefs = [], []
         for lf in d.leaves:
+            if lf.idx > 0 and _has_call(lf.node):
+                # C may skip this leaf (short-circuit), which would shift the stub call sequence
+                raise Unsupported("call in a short-circuited condition operand")
             prev, self._leaf_derefs = self._leaf_derefs, set()
             try:
                 res = self._eval(lf.node, s)
@@ -548,10 +668,7 @@ class FuncModel:
                 return self._assign(n.lvalue, n.rvalue, s)
             return self._assign(n.lvalue, c_ast.BinaryOp(n.op[:-1], n.lvalue, n.rvalue), s)
         if isinstance(n, c_ast.FuncCall):
-            # unknown callee: model result as an unconstrained input (stub)
-            self.stubs += 1
-            nm = n.name.name if isinstance(n.name, c_ast.ID) else "call"
-            return [(s, Val(z3.BitVec(f"stub_{nm}_{self.stubs}", BV)))]
+            return self._call(n, s)
         raise Unsupported(f"expression {type(n).__name__}")
 
     def _assign(self, lv, rv, s, post=False):
@@ -588,8 +705,10 @@ class State:
     brk: bool = False
     ret: Val | None = None
 
+    ncalls: dict = field(default_factory=dict)
+
     def fork(self, cond):
-        return State(dict(self.env), z3.And(self.pc, cond), self.done, self.brk, self.ret)
+        return State(dict(self.env), z3.And(self.pc, cond), self.done, self.brk, self.ret, self.ncalls)
 
 
 def feasible_forks(s, b):
@@ -628,6 +747,9 @@ def _range(sym, bits, signed):
     return []
 
 
+NORETURN = {"exit", "_exit", "_Exit", "abort", "longjmp", "siglongjmp", "__assert_fail", "pthread_exit", "quick_exit"}
+
+
 class CTypes:
     """Struct and enum information of a translation unit (for pointer/struct/enum modelling)."""
 
@@ -638,6 +760,14 @@ class CTypes:
         self.enum_tags: dict[str, str] = {}
         self.enum_typedefs: dict[str, str] = {}
         self._scalar_tds = collect_typedefs(ast) if ast is not None else {}
+        self.funcdecls: dict[str, c_ast.Decl] = {}
+        self.defined: set[str] = set()
+        for e in (ast.ext if ast is not None else []):
+            if isinstance(e, c_ast.FuncDef):
+                self.defined.add(e.decl.name)
+                self.funcdecls.setdefault(e.decl.name, e.decl)
+            elif isinstance(e, c_ast.Decl) and isinstance(e.type, c_ast.FuncDecl):
+                self.funcdecls[e.name] = e
         if ast is not None:
             for n in _walk(ast):
                 if isinstance(n, c_ast.Struct) and n.name and n.decls is not None:
@@ -692,6 +822,24 @@ class CTypes:
             if nm in self.typedef_structs:
                 return self.struct_of(self.typedef_structs[nm])
         return None
+
+
+def _has_call(n):
+    return any(isinstance(x, c_ast.FuncCall) and not (isinstance(x.name, c_ast.ID) and x.name.name == "__builtin_expect")
+               for x in _walk(n))
+
+
+def _has_effects(n):
+    for x in _walk(n):
+        if isinstance(x, (c_ast.FuncCall, c_ast.Assignment)) or (isinstance(x, c_ast.UnaryOp) and x.op in ("++", "--", "p++", "p--")):
+            return True
+    return False
+
+
+def _set_declname(t, name):
+    while not isinstance(t, c_ast.TypeDecl):
+        t = t.type
+    t.declname = name
 
 
 def _const_int(n, consts):

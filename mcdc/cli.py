@@ -34,7 +34,9 @@ def analyze(path: str, baseline: int = 0, unroll: int = 4) -> dict:
             "loop_bound_truncated": res.truncated, "stubs": res.stubs,
             "decisions": [{"id": d.id, "line": d.line, "kind": d.kind, "text": d.text, "conditions": len(d.leaves), "reqs": d.reqs} for d in fm.order],
             "seconds": round(time.time() - t0, 2),
-            "call_args": [fm.call_args(t) for t in res.tests], "has_ptr": bool(fm.objs),
+            "call_args": [fm.call_args(t) for t in res.tests], "has_ptr": bool(fm.objs) or bool(fm.calls),
+            "stub_setup": [fm.stub_setup(t) for t in res.tests], "stub_defs": fm.stub_defs(),
+            "predicted": [fm.predict(t) if fm.ret_type != "void" else None for t in res.tests], "stubbed_callees": sorted(fm.calls),
         })
     _verify(path, report, baseline)
     return report
@@ -46,14 +48,18 @@ def _verify(path, report, baseline):
         if any(ct == "stub" for _, ct in fn["params"]):
             fn["oracle_note"] = "contains stubbed calls/uninitialised reads: not executable without stubs"
             continue
-        for args in fn["call_args"]:
-            calls.append((fn["name"], fn["ret"], args))
+        for args, setup in zip(fn["call_args"], fn["stub_setup"]):
+            calls.append((fn["name"], fn["ret"], args, setup))
         if baseline and not fn["has_ptr"]:
             for row in harness.random_vectors(fn["params"], baseline, seed=1):
                 rcalls.append((fn["name"], fn["ret"], row))
     if not calls:
         return
-    m = harness.measure(path, calls)
+    defs = {}
+    for fn in report["functions"]:
+        defs.update(fn.get("stub_defs", {}))
+    prelude = "\n".join(defs.values())
+    m = harness.measure(path, calls, prelude=prelude)
     report["oracle"] = {"tool": "clang -fcoverage-mcdc / llvm-cov", "tests": len(calls),
                         "mcdc_pct": harness.pct(m["summary"], "mcdc"), "branch_pct": harness.pct(m["summary"], "branches"),
                         "line_pct": harness.pct(m["summary"], "lines")}
@@ -79,8 +85,12 @@ def _verify(path, report, baseline):
             continue
         fn["observed"] = [m["outputs"][i + k][1] for k in range(len(fn["tests"]))]
         i += len(fn["tests"])
+        for t, p, o in zip(fn["tests"], fn["predicted"], fn["observed"]):
+            if p is not None and o != "void" and int(o) != p:
+                report["oracle"].setdefault("model_mismatches", []).append({"function": fn["name"], "test": t, "model": p, "observed": o})
+    report["oracle"].setdefault("model_mismatches", [])
     if rcalls:
-        r = harness.measure(path, rcalls)
+        r = harness.measure(path, rcalls, prelude=prelude)
         report["random_baseline"] = {"tests": len(rcalls), "mcdc_pct": harness.pct(r["summary"], "mcdc"),
                                      "branch_pct": harness.pct(r["summary"], "branches")}
 

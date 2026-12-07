@@ -103,11 +103,11 @@ def test_mini_corpus_end_to_end():
     assert b["uses_ptr"]["bucket"] == "ok_trivial"
     assert b["ptr_logic"]["bucket"] == "ok", b["ptr_logic"]
     assert b["ptr_logic"]["unexplained"] == [] and b["ptr_logic"]["decisions"] == 2
-    assert b["calls_ext"]["bucket"] == "stubbed_calls"
+    assert b["calls_ext"]["bucket"] == "ok" and b["calls_ext"]["stubbed_callees"] == ["ext_call"]
     assert b["wide"]["bucket"] == "unsupported"
     assert b["nothing"]["bucket"] == "ok_trivial"
     s = rep["summary"]
-    assert s["functions"] == 6 and s["analyzable_pct"] == 66.7 and s["analyzable_nontrivial_pct"] == 33.3
+    assert s["functions"] == 6 and s["analyzable_pct"] == 83.3 and s["analyzable_nontrivial_pct"] == 50.0
     assert "clamp_ok" in corpus.to_markdown(rep)
 
 

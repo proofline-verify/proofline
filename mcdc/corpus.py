@@ -33,7 +33,7 @@ import tempfile
 import time
 from collections import Counter
 
-BUCKETS = ["ok", "ok_trivial", "preprocess_failed", "parse_failed", "unsupported", "stubbed_calls",
+BUCKETS = ["ok", "ok_trivial", "preprocess_failed", "parse_failed", "unsupported", "stubbed_calls", "model_mismatch",
            "solver_unknown", "oracle_error", "unexplained_gaps", "timeout"]
 OK = ("ok", "ok_trivial")
 
@@ -275,12 +275,21 @@ def _analyze_func(f, span, lines, tdefs, flat_path, unroll, FuncModel, Unsupport
         return {**rec, "bucket": "solver_unknown", "seconds": round(time.time() - t0, 2)}
     if not fm.order:
         return {**rec, "bucket": "ok_trivial", "seconds": round(time.time() - t0, 2)}
-    calls = [(res.func, fm.ret_type, fm.call_args(t)) for t in res.tests]
+    calls = [(res.func, fm.ret_type, fm.call_args(t), fm.stub_setup(t)) for t in res.tests]
+    rec["stubbed_callees"] = sorted(fm.calls)
     try:
-        m = harness.measure(flat_path, calls, link_unresolved=True, run_timeout=20)
+        m = harness.measure(flat_path, calls, link_unresolved=True, run_timeout=20, prelude=fm.stub_prelude())
     except Exception as e:  # noqa: BLE001
         err = getattr(e, "stderr", "") or str(e)
         return {**rec, "bucket": "oracle_error", "reason": (str(err).strip().splitlines() or [""])[-1][:160], "seconds": round(time.time() - t0, 2)}
+    mism = []
+    if fm.ret_type != "void" and fm.paths <= 512:
+        for t, o in zip(res.tests, m["outputs"]):
+            exp = fm.predict(t)
+            if exp is not None and int(o[1]) != _as_ret(exp, fm):
+                mism.append({"test": t, "model": exp, "observed": o[1]})
+    if mism:
+        return {**rec, "bucket": "model_mismatch", "detail": str(mism[0])[:200], "seconds": round(time.time() - t0, 2)}
     gaps = [g for g in m["gaps"] if span["start"] <= g["line"] <= span["end"]]
     unexplained = []
     by_line = {}
@@ -296,6 +305,16 @@ def _analyze_func(f, span, lines, tdefs, flat_path, unroll, FuncModel, Unsupport
             unexplained.append(g)
     rec.update(oracle_gaps=len(gaps), unexplained=unexplained, seconds=round(time.time() - t0, 2))
     return {**rec, "bucket": "unexplained_gaps" if unexplained else "ok"}
+
+
+def _as_ret(v, fm):
+    """Model value narrowed to the C return type, as printed by the harness via (long long)."""
+    try:
+        bits, signed = fm._tinfo(fm.ret_type)
+    except Exception:  # noqa: BLE001
+        return v
+    v &= (1 << bits) - 1
+    return v - (1 << bits) if signed and v >= (1 << (bits - 1)) else v
 
 
 # ---------------------------------------------------------------- project configuration
@@ -372,6 +391,8 @@ def summarize(recs: list[dict]) -> dict:
         "analyzable_pct": round(100.0 * ok / n, 1) if n else None,
         "analyzable_nontrivial_pct": round(100.0 * b["ok"] / n, 1) if n else None,
         "unexplained_gap_functions": b["unexplained_gaps"],
+        "ok_with_stubs": sum(1 for r in funcs if r["bucket"] in ("ok", "ok_trivial") and r.get("stubbed_callees")),
+        "model_mismatch_functions": b["model_mismatch"],
         "top_unsupported": reasons.most_common(12),
         "top_parse_errors": parse_err.most_common(5),
     }

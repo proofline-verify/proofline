@@ -54,6 +54,7 @@ def test_all_supported_and_oracle_reconciled(report):
     assert report["unsupported"] == []
     assert {f["name"] for f in report["functions"]} == {"guarded", "unguarded", "update"}
     assert report["oracle"]["gaps_unexplained"] == []
+    assert report["oracle"]["model_mismatches"] == []
     assert report["oracle"]["mcdc_pct"] is not None
 
 

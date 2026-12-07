@@ -40,8 +40,10 @@ python3 -m pytest -q tests
 C subset: int/unsigned/short/char/bool/stdint/enum params and locals, arithmetic and bitwise ops, if/else, ternary,
 bounded loops, early return, and pointer-to-struct / pointer-to-scalar params (NULL-or-valid objects; generated vectors
 never dereference NULL; distinct pointer params assumed not to alias). **Not yet:** char/void pointers, arrays, unions,
-globals, floats, 64-bit `long`, switch, calls (stubs), C++. On NASA OSAL 5.4% of functions are analyzable today and
-none of the non-trivial ones (most call other functions); controllable call stubs are the next milestone.
+globals, floats, 64-bit `long`, switch, C++. Calls to external functions get controllable stubs (the k-th call returns
+a solver-chosen value; the oracle links identical stubs), so results are unit-level evidence with stubbed
+dependencies. Every test's observed return value is also checked against the model's prediction.
+On NASA OSAL 7.9% of functions are analyzable today, 1.5% non-trivial (7 functions, all with stubs).
 Loop proofs beyond the unroll bound are labelled `equivalent-bounded`, never `equivalent`.
 Not a qualified tool (DO-330); outputs are review inputs, not certification credit.
 

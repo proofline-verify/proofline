@@ -14,12 +14,13 @@ PROFDATA = os.environ.get("LLVM_PROFDATA", "llvm-profdata")
 COV = os.environ.get("LLVM_COV", "llvm-cov")
 
 
-def _harness_src(src_path: str, calls: list[tuple[str, str, list[int]]]) -> str:
+def _harness_src(src_path: str, calls: list[tuple], prelude: str = "") -> str:
     # declare printf instead of #include <stdio.h>: the source may be a flattened TU that already
     # contains stdio's struct definitions (re-including would redefine them).
-    lines = [f'#include "{os.path.abspath(src_path)}"', "int printf(const char *, ...);", "int main(void){"]
-    for fn, ret, args in calls:
-        setup = [st for x in args if isinstance(x, dict) for st in x["setup"]]
+    lines = [f'#include "{os.path.abspath(src_path)}"', "int printf(const char *, ...);", prelude, "int main(void){"]
+    for c in calls:
+        fn, ret, args = c[:3]
+        setup = (list(c[3]) if len(c) > 3 else []) + [st for x in args if isinstance(x, dict) for st in x["setup"]]
         a = ", ".join(x["expr"] if isinstance(x, dict) else (str(x) if x >= 0 else f"({x})") for x in args)
         if ret == "void":
             body = f'{fn}({a}); printf("{fn}\\tvoid\\n");'
@@ -30,13 +31,13 @@ def _harness_src(src_path: str, calls: list[tuple[str, str, list[int]]]) -> str:
     return "\n".join(lines)
 
 
-def measure(src_path: str, calls: list[tuple[str, str, list[int]]], link_unresolved: bool = False,
-            run_timeout: float | None = None) -> dict:
+def measure(src_path: str, calls: list[tuple], link_unresolved: bool = False,
+            run_timeout: float | None = None, prelude: str = "") -> dict:
     """Run calls; return llvm-cov MC/DC + branch summary for src_path and observed outputs."""
     with tempfile.TemporaryDirectory() as td:
         h = os.path.join(td, "harness.c")
         with open(h, "w") as f:
-            f.write(_harness_src(src_path, calls))
+            f.write(_harness_src(src_path, calls, prelude))
         exe = os.path.join(td, "h")
         subprocess.run([CLANG, "-O0", "-w", "-fprofile-instr-generate", "-fcoverage-mapping", "-fcoverage-mcdc", h, "-o", exe]
                        + (["-no-pie", "-Wl,--unresolved-symbols=ignore-all"] if link_unresolved else []),
