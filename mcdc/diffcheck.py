@@ -61,7 +61,11 @@ def _functions(text):
 
 
 def run(repo, base, head, paths=None, includes=(), defines=(), unroll=8):
-    files = [f for f in _git(repo, "diff", "--name-only", f"{base}...{head}", "--", "*.c").split() if f]
+    try:  # compare against the merge base, so changes that landed on the base branch meanwhile are not attributed
+        base = _git(repo, "merge-base", base, head).strip() or base
+    except subprocess.CalledProcessError:
+        pass  # shallow history: compare the two revisions directly
+    files = [f for f in _git(repo, "diff", "--name-only", base, head, "--", "*.c").split() if f]
     if paths:
         files = [f for f in files if any(fnmatch.fnmatch(f, p) for p in paths)]
     rows = []
@@ -111,7 +115,8 @@ def to_md(rows, base, head):
     else:
         out += ["| | File | Function | Verdict | Input where old and new differ (old → new) / note |", "|---|---|---|---|---|"]
         for r in rows:
-            detail = f"`{r['counterexample']}` ({r['old_value']} → {r['new_value']})" if r.get("counterexample") and r["verdict"] == "different" \
+            cex = ", ".join(f"{k}={v}" for k, v in (r.get("counterexample") or {}).items())
+            detail = f"`{cex}`: old returns {r['old_value']}, new returns {r['new_value']}" if cex and r["verdict"] == "different" \
                 else (r.get("note") or "")
             out.append(f"| {ICON.get(r['verdict'], '')} | {r['file']} | `{r['function']}` | {r['verdict']} | {detail} |")
     out += ["", "<sub>equivalent = return value identical for every input (bounded: within the loop unroll bound). "

@@ -5,22 +5,22 @@ branding:
   color: green
 inputs:
   base:
-    description: Base revision (default: the pull request base)
+    description: "Base revision (default: the pull request base)"
     default: ${{ github.event.pull_request.base.sha }}
   head:
-    description: Head revision (default: the pull request head, else the current commit)
+    description: "Head revision (default: the pull request head, else the current commit)"
     default: ${{ github.event.pull_request.head.sha || github.sha }}
   paths:
-    description: Space-separated globs of C files to check (default: all changed .c files)
+    description: "Space-separated globs of C files to check (default: all changed .c files)"
     default: ""
   cflags:
-    description: Extra preprocessor flags for resolving macros and headers, e.g. "-I include -D LINUX"
+    description: "Extra preprocessor flags for resolving macros and headers, e.g. '-I include -D LINUX'"
     default: ""
   fail-on:
     description: "'different' fails the check on a confirmed behaviour change; 'none' only reports"
     default: different
   comment:
-    description: Post the report as a pull request comment (needs pull-requests write permission)
+    description: "Post the report as a pull request comment (needs pull-requests write permission)"
     default: "true"
 runs:
   using: composite
