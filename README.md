@@ -11,6 +11,30 @@
 2. **Equivalence proofs.** Given an original function and an AI-refactored or translated one, proves they return the
    same value for every input, or gives a counterexample that is confirmed by compiling and running both natively.
 
+## Check AI-written pull requests (GitHub Action)
+For every C function a pull request changes, Proofline proves the new version returns the same value for every
+input, or posts the input where old and new differ, confirmed by compiling and running both. Add
+`.github/workflows/proofline.yml` to your repo:
+```yaml
+name: proofline
+on: pull_request
+permissions: {contents: read, pull-requests: write}
+jobs:
+  equivalence:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - uses: proofline-verify/proofline@main
+        with:
+          paths: "src/**.c"          # optional
+          cflags: "-I include"       # optional: headers/macros needed to parse your code
+```
+Locally: `python3 -m mcdc.diffcheck --base origin/main --head HEAD`. Functions outside the supported subset (calls,
+arrays, strings, floats; see limits below) are listed as `unsupported`, never silently passed.
+Nightly, the [scoreboard workflow](../../actions/workflows/scoreboard.yml) runs the engine over all 467 functions of
+NASA OSAL and publishes how many it can verify.
+
 ## 30-second example
 An AI "refactor" changed `alt_ft < 750` to `alt_ft <= 750` in a landing-gear warning. Tests passed. Proofline:
 ```

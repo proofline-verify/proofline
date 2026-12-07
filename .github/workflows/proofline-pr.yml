@@ -1,0 +1,16 @@
+name: proofline-pr
+on:
+  pull_request:
+    paths: ["**.c"]
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  equivalence:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - uses: ./
+        with:
+          paths: "examples/*.c"

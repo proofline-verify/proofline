@@ -1,0 +1,65 @@
+name: Proofline equivalence check
+description: For every C function changed in a pull request, prove the new version behaves identically, or show an input where it differs (confirmed by running both).
+branding:
+  icon: check-circle
+  color: green
+inputs:
+  base:
+    description: Base revision (default: the pull request base)
+    default: ${{ github.event.pull_request.base.sha }}
+  head:
+    description: Head revision (default: the pull request head, else the current commit)
+    default: ${{ github.event.pull_request.head.sha || github.sha }}
+  paths:
+    description: Space-separated globs of C files to check (default: all changed .c files)
+    default: ""
+  cflags:
+    description: Extra preprocessor flags for resolving macros and headers, e.g. "-I include -D LINUX"
+    default: ""
+  fail-on:
+    description: "'different' fails the check on a confirmed behaviour change; 'none' only reports"
+    default: different
+  comment:
+    description: Post the report as a pull request comment (needs pull-requests write permission)
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - name: Install toolchain
+      shell: bash
+      run: |
+        sudo apt-get update -q >/dev/null && sudo apt-get install -y -q clang-18 >/dev/null
+        sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+        python -m pip install -q z3-solver pycparser
+    - name: Check changed functions
+      shell: bash
+      env:
+        PL_BASE: ${{ inputs.base }}
+        PL_HEAD: ${{ inputs.head }}
+        PL_PATHS: ${{ inputs.paths }}
+        PL_CFLAGS: ${{ inputs.cflags }}
+        PL_FAIL: ${{ inputs.fail-on }}
+        PL_ACTION: ${{ github.action_path }}
+      run: |
+        if [ -z "$PL_BASE" ]; then PL_BASE=$(git rev-parse "$PL_HEAD~1"); fi
+        args=(); for p in $PL_PATHS; do args+=(--paths "$p"); done
+        set +e
+        PYTHONPATH="$PL_ACTION" python -m mcdc.diffcheck --repo . --base "$PL_BASE" --head "$PL_HEAD" "${args[@]}" $PL_CFLAGS \
+          --md "$RUNNER_TEMP/proofline.md" --fail-on "$PL_FAIL"
+        rc=$?
+        set -e
+        cat "$RUNNER_TEMP/proofline.md" >> "$GITHUB_STEP_SUMMARY"
+        echo "rc=$rc" >> "$GITHUB_ENV"
+    - name: Comment on the pull request
+      if: ${{ inputs.comment == 'true' && github.event.pull_request.number }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR: ${{ github.event.pull_request.number }}
+      run: gh pr comment "$PR" --body-file "$RUNNER_TEMP/proofline.md" --repo "$GITHUB_REPOSITORY" || echo "comment skipped (no permission)"
+    - name: Result
+      shell: bash
+      run: exit "$rc"

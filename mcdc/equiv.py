@@ -20,7 +20,7 @@ from dataclasses import asdict, dataclass
 
 import z3
 
-from .symexec import FuncModel, Unsupported, parse_c
+from .symexec import CTypes, FuncModel, Unsupported, collect_typedefs, parse_c_types
 
 CLANG = os.environ.get("CLANG", "clang")
 
@@ -37,12 +37,24 @@ class EquivResult:
     note: str = ""
 
 
-def _load(path: str, name: str, unroll: int):
+def _parse(path: str):
+    """Parse a C file (plain, or a preprocessed translation unit with GNU extensions)."""
     src = open(path).read()
-    funcs, lines = parse_c(src)
+    try:
+        funcs, lines, ast = parse_c_types(src)
+        return funcs, lines, ast
+    except Exception:  # noqa: BLE001 - fall back to the tolerant corpus parser
+        from pycparser import c_ast
+        from .corpus import parse_tolerant, sanitize
+        ast, _ = parse_tolerant(sanitize(src))
+        return [e for e in ast.ext if isinstance(e, c_ast.FuncDef)], src.split("\n"), ast
+
+
+def _load(path: str, name: str, unroll: int):
+    funcs, lines, ast = _parse(path)
     for f in funcs:
         if f.decl.name == name:
-            return FuncModel(f, lines, unroll=unroll).run()
+            return FuncModel(f, lines, unroll=unroll, typedefs=collect_typedefs(ast), types=CTypes(ast)).run()
     raise KeyError(f"function {name} not found in {path}")
 
 
@@ -108,29 +120,52 @@ def check(old_path: str, old_name: str, new_path: str, new_name: str, unroll: in
 
 
 def _native(old_path, old_name, new_path, new_name, fa, cex):
-    """Compile both functions in separate translation units and run them on the counterexample."""
+    """Run both functions on the counterexample, natively. Each side is its own translation unit with a wrapper
+    pl_call_<tag>; every other global symbol is localised (objcopy -G), so two versions of the same file (with the
+    same function names, statics included) link side by side."""
     args = ", ".join(f"({cex[p.name]})" for p in fa.params)
-    proto = ", ".join(p.ctype for p in fa.params)
-    ret = "long long"
+    pargs = ", ".join(f"pl_p{i}" for i in range(len(fa.params)))
+    try:
+        proto = ", ".join(f"{_ctype_text(p)} pl_p{i}" for i, p in enumerate(fa.params)) or "void"
+    except Unsupported:
+        return False, None, None
     with tempfile.TemporaryDirectory() as td:
         objs = []
         for tag, path, name in (("a", old_path, old_name), ("b", new_path, new_name)):
+            w = os.path.join(td, tag + ".c")
+            open(w, "w").write(f'#include "{os.path.abspath(path)}"\n'
+                               f"long long pl_call_{tag}({proto}) {{ return (long long){name}({pargs}); }}\n")
             o = os.path.join(td, tag + ".o")
-            subprocess.run([CLANG, "-O0", "-w", "-c", "-include", "stdint.h", f"-D{name}=pl_fn_{tag}", "-Dmain=pl_unused_main_" + tag,
-                            os.path.abspath(path), "-o", o], check=True, capture_output=True)
+            try:
+                subprocess.run([CLANG, "-O0", "-w", "-c", "-Dmain=pl_unused_main_" + tag, w, "-o", o], check=True, capture_output=True)
+                subprocess.run(["objcopy", "-G", f"pl_call_{tag}", o], check=True, capture_output=True)
+            except subprocess.CalledProcessError:
+                return False, None, None
             objs.append(o)
-        hdr = "#include <stdint.h>\n#include <stdio.h>\ntypedef int bool;\n"
-        main = (hdr + f"{fa.ret_type} pl_fn_a({proto});\n{fa.ret_type} pl_fn_b({proto});\n"
-                f"int main(void){{printf(\"%lld %lld\\n\", ({ret})pl_fn_a({args}), ({ret})pl_fn_b({args}));return 0;}}\n")
+        main = (f"#include <stdio.h>\nlong long pl_call_a({proto});\nlong long pl_call_b({proto});\n"
+                f"int main(void){{printf(\"%lld %lld\\n\", pl_call_a({args}), pl_call_b({args}));return 0;}}\n")
         mc = os.path.join(td, "m.c")
         open(mc, "w").write(main)
         exe = os.path.join(td, "x")
         try:
-            subprocess.run([CLANG, "-O0", "-w", mc, *objs, "-o", exe], check=True, capture_output=True)
+            subprocess.run([CLANG, "-O0", "-w", "-no-pie", mc, *objs, "-Wl,--unresolved-symbols=ignore-all", "-o", exe],
+                           check=True, capture_output=True)
             out = subprocess.run([exe], capture_output=True, text=True, timeout=10, check=True).stdout.split()
             return True, int(out[0]), int(out[1])
         except Exception:
             return False, None, None
+
+
+def _ctype_text(p):
+    if p.ctype == "ptr":
+        raise Unsupported("pointer parameter")
+    return _scalar_text(p)
+
+
+def _scalar_text(p):
+    # declare by width/signedness so typedef names from the analysed file are not needed in the driver
+    base = {8: "char", 16: "short", 32: "int", 1: "int"}[p.bits]
+    return ("signed " if p.signed else "unsigned ") + base if p.bits != 1 else "int"
 
 
 def main(argv=None):

@@ -1,0 +1,22 @@
+name: scoreboard
+# Nightly real-code scoreboard: runs the engine over every function in NASA OSAL and publishes the funnel
+# (verified / unsupported by reason / unexplained gaps) in the run summary. No AI involved.
+on:
+  schedule: [{cron: "17 2 * * *"}]
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  osal:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: sudo apt-get update -q && sudo apt-get install -y -q clang-18 llvm-18 libclang-rt-18-dev
+      - run: sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang && sudo ln -sf /usr/bin/llvm-cov-18 /usr/local/bin/llvm-cov && sudo ln -sf /usr/bin/llvm-profdata-18 /usr/local/bin/llvm-profdata
+      - run: pip install z3-solver pycparser
+      - run: bash corpus/run_osal.sh "$RUNNER_TEMP/corpus"
+      - run: cat out/corpus_osal.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with: {name: corpus_osal, path: out/corpus_osal.*}
