@@ -58,6 +58,13 @@ open-file limits, a stripped environment (no tokens), a private temporary direct
 allows a network namespace. Use it on `pull_request` (fork PRs get a read-only token and no secrets). **Never use it
 with `pull_request_target`.**
 
+## Experimental: C → Rust translation check
+`python3 -m mcdc.xlang file.c file.rs FUNC` checks a C function against its (AI-)translated Rust version at LLVM IR
+level with [Alive2](https://github.com/AliveToolkit/alive2), then replays any counterexample by linking both natively.
+On a small pitfall suite it proves `x < 0 ? -x : x` ≡ `wrapping_abs()`, and catches `%` vs `rem_euclid`
+(`a=-572224117, n=15`: C -7, Rust 8) and a logical-vs-arithmetic shift. Needs `alive-tv` (built against LLVM 18,
+path in `ALIVE_TV`) and a Rust toolchain on LLVM 18 (`rustup toolchain install 1.81.0`). Integer signatures only (v0).
+
 ## 30-second example
 An AI "refactor" changed `alt_ft < 750` to `alt_ft <= 750` in a landing-gear warning. Tests passed. Proofline:
 ```
