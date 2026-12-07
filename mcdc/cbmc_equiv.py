@@ -34,6 +34,8 @@ from . import sandbox
 
 CLANG = os.environ.get("CLANG", "clang")
 CBMC = os.environ.get("CBMC", "cbmc")
+# preprocess with gcc when present: glibc headers seen through clang declare types (_Float32...) CBMC rejects
+PP = os.environ.get("PL_PP") or ("gcc" if shutil.which("gcc") else CLANG)
 PTR_ELEMS = 4
 SCALAR = re.compile(r"^(const\s+|volatile\s+)*(_Bool|bool|char|signed char|unsigned char|short|unsigned short|int|unsigned int|"
                     r"long|unsigned long|long long|unsigned long long|float|double|long double|__int128|unsigned __int128)$")
@@ -53,8 +55,8 @@ class Unsupported(Exception):
     pass
 
 
-def _flatten(path, flags):
-    r = subprocess.run([CLANG, "-E", "-P", "-w", "-std=gnu11", *flags, path], capture_output=True, text=True)
+def _flatten(path, flags, pp=CLANG):
+    r = subprocess.run([pp, "-E", "-P", "-w", "-std=gnu11", *flags, path], capture_output=True, text=True)
     if r.returncode:
         raise Unsupported("preprocess failed: " + (r.stderr.strip().splitlines() or ["?"])[-1][:160])
     return r.stdout
@@ -280,7 +282,12 @@ def _link(fo, fn, extra, td):
         if r.returncode:
             raise Unsupported("goto-instrument failed")
     gc([o2, n2], a)
-    return a
+    # program termination ends a path before the comparison; without this, inputs on which either version calls
+    # exit/abort would silently drop out of a "no difference" result (found by the competitor benchmark: fy_shuffle)
+    a2 = os.path.join(td, "all2.gb")
+    r = subprocess.run(["goto-instrument", "--generate-function-body", "(exit|_exit|_Exit|abort|__assert_fail|quick_exit)",
+                        "--generate-function-body-options", "assert-false-assume-false", a, a2], capture_output=True, text=True)
+    return a2 if r.returncode == 0 else a
 
 
 def _cbmc(files, unwind, timeout, assertions, solver=()):
@@ -359,7 +366,11 @@ def _decode(params, data):
 
 
 def _check(old_path, new_path, func, flags, extra, unwind, timeout):
-    old_text, new_text = _flatten(old_path, flags), _flatten(new_path, flags)
+    old_text, new_text = _flatten(old_path, flags), _flatten(new_path, flags)   # clang view: AST, symbols, native
+    try:  # gcc view of the same sources for CBMC (glibc through clang declares types CBMC rejects)
+        old_cb, new_cb = _flatten(old_path, flags, PP), _flatten(new_path, flags, PP)
+    except Unsupported:
+        old_cb, new_cb = old_text, new_text
     ao, an = _ast(old_text), _ast(new_text)
     ro, po, go, so, vo = _summary(ao, func)
     rn, pn, gn, sn, vn = _summary(an, func)
@@ -379,8 +390,8 @@ def _check(old_path, new_path, func, flags, extra, unwind, timeout):
         assume.append("globals start at their initial values; their final values are compared")
     with tempfile.TemporaryDirectory(prefix="pl_cbmc_") as td:
         fo, fn = os.path.join(td, "old.c"), os.path.join(td, "new.c")
-        open(fo, "w").write("#define main pl_old_main\n" + old_text + "\n" + harness)
-        open(fn, "w").write(_new_tu(new_text, defs_n, go))
+        open(fo, "w").write("#define main pl_old_main\n" + old_cb + "\n" + harness)
+        open(fn, "w").write(_new_tu(new_cb, defs_n, go))
         files = [_link(fo, fn, extra, td)]
         # SAT backend first (fast on control-heavy code); Z3 on timeout (wide multiplication, where SAT stalls)
         msgs, err = _cbmc(files, unwind, max(10, timeout // 3), True)
@@ -392,14 +403,17 @@ def _check(old_path, new_path, func, flags, extra, unwind, timeout):
         if errs and not props:
             return CbmcResult(func, "unsupported", note="cbmc: " + errs[-1][:160], assumptions=assume)
         nobody -= {"__CPROVER_assert"}
+        terminates = sorted({k.split(".")[0] for k, (st, _) in props.items() if st == "FAILURE" and
+                             k.split(".")[0] in ("exit", "_exit", "_Exit", "abort", "__assert_fail", "quick_exit")})
         labels = [v for k, v in props.items() if "error_label" in k]
         # property order follows source order: PL_ERR first, PL_REACH second
         eq = labels[0] if labels else None
         reach = labels[1] if len(labels) > 1 else None
         if reach is None or reach[0] != "FAILURE":
             # the end of the harness is unreachable within the bounds: any "no difference" would be vacuous
-            return CbmcResult(func, "inconclusive", note="no complete execution within the unwind bound "
-                              f"({unwind}); raise --unwind", assumptions=assume)
+            why = (f"every execution terminates the program ({', '.join(terminates)}) before outputs can be compared"
+                   if terminates else f"no complete execution within the unwind bound ({unwind}); raise --unwind")
+            return CbmcResult(func, "inconclusive", note=why, assumptions=assume)
         if eq is None:
             return CbmcResult(func, "inconclusive", note="no equivalence property in CBMC output", assumptions=assume)
         assume.append("inputs on which the original performs an invalid memory access or division by zero are excluded")
@@ -410,6 +424,9 @@ def _check(old_path, new_path, func, flags, extra, unwind, timeout):
             eq = ("FAILURE", ub_new[0][1][1])
             assume.append(f"new version: {ub_new[0][0]} can fail")
         unwound = all(s == "SUCCESS" for k, (s, _) in props.items() if "unwind" in k)
+        if eq[0] == "SUCCESS" and terminates:
+            return CbmcResult(func, "inconclusive", note="no difference found, but on some inputs a version terminates the "
+                              f"program ({', '.join(terminates)}) before outputs can be compared", assumptions=assume)
         if eq[0] == "SUCCESS":
             if nobody:
                 return CbmcResult(func, "unsupported", note="calls functions without a body: " + ", ".join(sorted(nobody))[:160],

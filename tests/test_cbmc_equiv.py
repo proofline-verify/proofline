@@ -74,3 +74,22 @@ def test_no_vacuous_bounded_verdict():
         assert check(o, o, "clamp", timeout=60).verdict == "bounded"
         low = check(o, n, "clamp", unwind=1, timeout=60)   # too few unwindings to reach the difference: says so
         assert low.verdict == "bounded" and any("unwound at most 1" in a for a in low.assumptions)
+
+
+EXIT_OLD = r"""
+#include <stdlib.h>
+static int seeded;
+int draw(int n) { if (!seeded) exit(1); return n; }
+"""
+EXIT_NEW = EXIT_OLD.replace("return n;", "return n + 1;")
+
+
+def test_exit_paths_are_not_silently_dropped():
+    """Regression: paths that call exit() never reach the comparison; a difference hidden behind them used to come
+    out 'proven'. Now such a result is inconclusive with the reason."""
+    with tempfile.TemporaryDirectory() as td:
+        o, n = os.path.join(td, "o.c"), os.path.join(td, "n.c")
+        open(o, "w").write(EXIT_OLD)
+        open(n, "w").write(EXIT_NEW)
+        r = check(o, n, "draw", timeout=60)
+        assert r.verdict == "inconclusive" and "exit" in r.note
