@@ -67,6 +67,8 @@ def check(old_path: str, old_name: str, new_path: str, new_name: str, unroll: in
         fa, fb = _load(old_path, old_name, unroll), _load(new_path, new_name, unroll)
     except Unsupported as e:
         return EquivResult(old_name, new_name, "unsupported", note=str(e))
+    if fa.objs or fb.objs:
+        return EquivResult(old_name, new_name, "unsupported", note="pointer parameters not yet supported for equivalence (v0)")
     if [(p.ctype) for p in fa.params] != [(p.ctype) for p in fb.params]:
         return EquivResult(old_name, new_name, "unsupported", note="parameter lists differ")
     if fa.stubs or fb.stubs:

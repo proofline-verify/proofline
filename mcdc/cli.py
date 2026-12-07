@@ -12,17 +12,18 @@ import time
 
 from . import harness
 from .mcdc import solve
-from .symexec import FuncModel, Unsupported, parse_c
+from .symexec import CTypes, FuncModel, Unsupported, collect_typedefs, parse_c_types
 
 
 def analyze(path: str, baseline: int = 0, unroll: int = 4) -> dict:
     src = open(path).read()
-    funcs, lines = parse_c(src)
+    funcs, lines, ast = parse_c_types(src)
+    tdefs, types = collect_typedefs(ast), CTypes(ast)
     report = {"file": path, "functions": [], "unsupported": []}
     for f in funcs:
         t0 = time.time()
         try:
-            fm = FuncModel(f, lines, unroll=unroll).run()
+            fm = FuncModel(f, lines, unroll=unroll, typedefs=tdefs, types=types).run()
             res = solve(fm)
         except Unsupported as e:
             report["unsupported"].append({"function": f.decl.name, "reason": str(e)})
@@ -33,6 +34,7 @@ def analyze(path: str, baseline: int = 0, unroll: int = 4) -> dict:
             "loop_bound_truncated": res.truncated, "stubs": res.stubs,
             "decisions": [{"id": d.id, "line": d.line, "kind": d.kind, "text": d.text, "conditions": len(d.leaves), "reqs": d.reqs} for d in fm.order],
             "seconds": round(time.time() - t0, 2),
+            "call_args": [fm.call_args(t) for t in res.tests], "has_ptr": bool(fm.objs),
         })
     _verify(path, report, baseline)
     return report
@@ -44,10 +46,9 @@ def _verify(path, report, baseline):
         if any(ct == "stub" for _, ct in fn["params"]):
             fn["oracle_note"] = "contains stubbed calls/uninitialised reads: not executable without stubs"
             continue
-        names = [p for p, _ in fn["params"]]
-        for t in fn["tests"]:
-            calls.append((fn["name"], fn["ret"], [t[n] for n in names]))
-        if baseline:
+        for args in fn["call_args"]:
+            calls.append((fn["name"], fn["ret"], args))
+        if baseline and not fn["has_ptr"]:
             for row in harness.random_vectors(fn["params"], baseline, seed=1):
                 rcalls.append((fn["name"], fn["ret"], row))
     if not calls:
@@ -106,7 +107,7 @@ def to_markdown(rep: dict) -> str:
         out.append("|---|" + "---|" * (len(names) + 1))
         for i, t in enumerate(fn["tests"]):
             obs = fn.get("observed", ["n/a"] * len(fn["tests"]))[i]
-            out.append(f"| T{i+1} | " + " | ".join(str(t[n]) for n in names) + f" | {obs} |")
+            out.append(f"| T{i+1} | " + " | ".join(str(t.get(n, "-")) for n in names) + f" | {obs} |")
         out += ["", "| Decision | Line | Condition | Requirement | Status | Pair / note |", "|---|---|---|---|---|---|"]
         for o in fn["objectives"]:
             pair = f"T{o['pair'][0]+1} / T{o['pair'][1]+1}" if o["pair"] else o["note"]

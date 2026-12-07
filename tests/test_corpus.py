@@ -18,6 +18,9 @@ HDR = """
 typedef int32_t int32;
 typedef int32 status_t;
 typedef struct { int a; } obj_t;
+#define NULL ((void *)0)
+typedef enum { MODE_OFF, MODE_ARMED, MODE_ACTIVE } mode_t;
+typedef struct { mode_t mode; obj_t inner; uint16_t limit; } ctl_t;
 static inline int hdr_helper(int x) { return x > 1 ? x : 0; }
 int ext_call(int);
 #endif
@@ -34,6 +37,14 @@ status_t clamp_ok(int32 v, uint8_t en)
     return 0;
 }
 int uses_ptr(obj_t *o) { return o->a; }
+/* pointer params: NULL guard, nested member, enum member, write through pointer */
+int ptr_logic(const ctl_t *c, unsigned int *out)
+{
+    if (c == NULL || out == NULL) { return -1; }
+    if (c->mode == MODE_ACTIVE && (c->inner.a > (int)c->limit || c->inner.a < 0)) { *out = 1u; return 1; }
+    *out = 0u;
+    return 0;
+}
 int calls_ext(int x) { if (x > 2) return ext_call(x); return 0; }
 long wide(long x) { return x > 0; }
 void nothing(void) { }
@@ -86,15 +97,17 @@ def test_mini_corpus_end_to_end():
         open(os.path.join(td, "m.c"), "w").write(SRC)
         rep = corpus.run_corpus(td, "mini", ["*.c"], ["inc"], [], jobs=1, timeout=120)
     b = {r["function"]: r for r in rep["records"]}
-    assert set(b) == {"clamp_ok", "uses_ptr", "calls_ext", "wide", "nothing"}  # header inline not counted
+    assert set(b) == {"clamp_ok", "uses_ptr", "ptr_logic", "calls_ext", "wide", "nothing"}  # header inline not counted
     assert b["clamp_ok"]["bucket"] == "ok", b["clamp_ok"]
     assert b["clamp_ok"]["unexplained"] == [] and b["clamp_ok"]["decisions"] == 1
-    assert b["uses_ptr"]["bucket"] == "unsupported"
+    assert b["uses_ptr"]["bucket"] == "ok_trivial"
+    assert b["ptr_logic"]["bucket"] == "ok", b["ptr_logic"]
+    assert b["ptr_logic"]["unexplained"] == [] and b["ptr_logic"]["decisions"] == 2
     assert b["calls_ext"]["bucket"] == "stubbed_calls"
     assert b["wide"]["bucket"] == "unsupported"
     assert b["nothing"]["bucket"] == "ok_trivial"
     s = rep["summary"]
-    assert s["functions"] == 5 and s["analyzable_pct"] == 40.0 and s["analyzable_nontrivial_pct"] == 20.0
+    assert s["functions"] == 6 and s["analyzable_pct"] == 66.7 and s["analyzable_nontrivial_pct"] == 33.3
     assert "clamp_ok" in corpus.to_markdown(rep)
 
 

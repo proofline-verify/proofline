@@ -75,7 +75,7 @@ def _flip_leaf(t, c):
 
 def solve(fm: FuncModel, timeout_ms: int = 15000) -> Result:
     seen: set = set()
-    syms = {p.sym.get_id(): p.sym for p in fm.params}
+    syms = {p.sym.get_id(): p.sym for p in fm.params + fm.extra}
     for e in fm.assumptions + [x for d in fm.order for o in d.occurrences for x in [o.pathcond, *o.leaf_vals]]:
         for c in _consts(e, seen):
             syms.setdefault(c.get_id(), c)
@@ -145,7 +145,8 @@ def solve(fm: FuncModel, timeout_ms: int = 15000) -> Result:
                     break
             objectives.append(obj or _classify(d, c, base, timeout_ms))
 
-    params = [(p.name, p.ctype) for p in fm.params] + [(nm, "stub") for nm in names if nm not in {p.name for p in fm.params}]
+    known = fm.params + fm.extra
+    params = [(str(p.sym), p.ctype) for p in known] + [(nm, "stub") for nm in names if nm not in {str(p.sym) for p in known}]
     return Result(fm.name, params, tests, objectives, fm.paths, fm.truncated, fm.stubs)
 
 

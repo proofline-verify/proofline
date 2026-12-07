@@ -45,6 +45,7 @@ class Unsupported(Exception):
 class Val:
     e: z3.BitVecRef
     signed: bool = True
+    obj: str | None = None  # set for a pointer to a modelled object (param name); e is 0 iff NULL
 
 
 @dataclass
@@ -89,9 +90,14 @@ class Param:
 
 class FuncModel:
     def __init__(self, func: c_ast.FuncDef, src_lines: list[str], unroll: int = 4, max_paths: int = 4096,
-                 typedefs: dict | None = None):
+                 typedefs: dict | None = None, types: "CTypes | None" = None):
         self.func = func
         self.typedefs = typedefs or {}
+        self.types = types or CTypes()
+        self.extra: list[Param] = []      # object-field inputs reached through pointer params (created lazily)
+        self.objs: dict[str, dict] = {}   # pointer param name -> {"kind": "struct"|"scalar", "node", "null", "ctext"}
+        self._initial: dict[str, Val] = {}
+        self._leaf_derefs = None
         self.name = func.decl.name
         self.src_lines = src_lines
         self.unroll = unroll
@@ -111,10 +117,13 @@ class FuncModel:
     def _typename(self, t) -> str:
         if isinstance(t, c_ast.TypeDecl) and isinstance(t.type, c_ast.IdentifierType):
             return " ".join(t.type.names)
+        if isinstance(t, c_ast.TypeDecl) and isinstance(t.type, c_ast.Enum):
+            return self.types.enum_type(t.type)
         raise Unsupported(f"unsupported type {type(t).__name__}")
 
     def _tinfo(self, name: str):
         name = resolve_typedef(name, self.typedefs)
+        name = self.types.enum_typedefs.get(name, name)
         if "long" in name.split():
             # LP64 targets (the clang oracle) make long 64-bit; the engine models 32-bit bit-vectors only.
             raise Unsupported(f"64-bit type '{name}' (engine models <= 32-bit scalars)")
@@ -129,6 +138,11 @@ class FuncModel:
         for p in args.params:
             if isinstance(p, c_ast.Typename):  # (void)
                 continue
+            if isinstance(p, c_ast.EllipsisParam):
+                raise Unsupported("variadic function")
+            if isinstance(p.type, c_ast.PtrDecl):
+                self._build_ptr_param(p)
+                continue
             tn = self._typename(p.type)
             bits, signed = self._tinfo(tn)
             sym = z3.BitVec(p.name, BV)
@@ -141,6 +155,139 @@ class FuncModel:
                 else:
                     self.assumptions.append(z3.ULE(sym, (1 << bits) - 1))
             self.params.append(Param(p.name, tn, bits, signed, sym))
+
+    def _build_ptr_param(self, p):
+        """Pointer param -> NULL-or-valid object. Object fields become inputs lazily (on first read)."""
+        import copy
+        pt = p.type.type
+        if not isinstance(pt, c_ast.TypeDecl):
+            raise Unsupported(f"pointer to {type(pt).__name__}")
+        node = self.types.struct_of(pt.type)
+        if node is not None:
+            kind = "struct"
+        else:
+            if not isinstance(pt.type, (c_ast.IdentifierType, c_ast.Enum)):
+                raise Unsupported(f"pointer to {type(pt.type).__name__}")
+            tn = self._typename(pt)
+            if resolve_typedef(tn, self.typedefs) in ("void",):
+                raise Unsupported("pointer to void")
+            self._tinfo(tn)
+            if self._tinfo(tn)[0] == 8:
+                raise Unsupported("pointer to char (string/buffer)")
+            node, kind = tn, "scalar"
+        td = copy.deepcopy(pt)
+        td.quals = [q for q in td.quals if q not in ("const", "volatile")]
+        td.declname = f"pl_o_{p.name}"
+        null = z3.BitVec(f"{p.name}__null", BV)
+        self.assumptions.append(z3.Or(null == 0, null == 1))
+        self.objs[p.name] = {"kind": kind, "node": node, "null": null, "ctext": self._gen._generate_type(td)}
+        self.params.append(Param(p.name, "ptr", 32, False, null))
+
+    def _ptr_val(self, name):
+        o = self.objs[name]
+        return Val(z3.If(o["null"] == 1, z3.BitVecVal(0, BV), z3.BitVecVal(1, BV)), False, obj=name)
+
+    def _field_info(self, obj, path):
+        """(bits, signed, ctype) of a scalar reached by path ([] = the pointee itself for scalar pointers)."""
+        o = self.objs[obj]
+        if o["kind"] == "scalar":
+            if path:
+                raise Unsupported("member access on scalar pointer")
+            return (*self._tinfo(o["node"]), o["node"])
+        node = o["node"]
+        for i, f in enumerate(path):
+            decl = next((d for d in (node.decls or []) if d.name == f), None)
+            if decl is None:
+                raise Unsupported(f"unknown struct member {f}")
+            if decl.bitsize is not None:
+                raise Unsupported("bit-field member")
+            t = decl.type
+            if not isinstance(t, c_ast.TypeDecl):
+                raise Unsupported(f"member {f} of type {type(t).__name__}")
+            sub = self.types.struct_of(t.type)
+            if sub is not None:
+                if i == len(path) - 1:
+                    raise Unsupported("whole-struct value")
+                node = sub
+                continue
+            if i != len(path) - 1:
+                raise Unsupported("member access on scalar member")
+            tn = self._typename(t)
+            return (*self._tinfo(tn), tn)
+        raise Unsupported("whole-struct value")
+
+    def _key(self, n, s):
+        """Lvalue key for an object member/pointee, or None if n is not one. Returns (key, obj, path)."""
+        if isinstance(n, c_ast.StructRef):
+            if n.type == "->":
+                base = self._ptr_of(n.name, s)
+                return f"{base}->{n.field.name}", base, [n.field.name]
+            inner = self._key(n.name, s)
+            if inner is None:
+                raise Unsupported("member of non-modelled struct")
+            k, obj, path = inner
+            return f"{k}.{n.field.name}", obj, path + [n.field.name]
+        if isinstance(n, c_ast.UnaryOp) and n.op == "*":
+            base = self._ptr_of(n.expr, s)
+            if self.objs[base]["kind"] == "struct":
+                return f"{base}->", base, []
+            return f"*{base}", base, []
+        return None
+
+    def _ptr_of(self, n, s):
+        if isinstance(n, c_ast.ID) and n.name in s.env and s.env[n.name].obj:
+            return s.env[n.name].obj
+        raise Unsupported("dereference of unmodelled pointer")
+
+    def _norm(self, key, obj, path):
+        # "(*p).f" and "p->f" name the same member
+        return f"{obj}->" + ".".join(path) if self.objs[obj]["kind"] == "struct" else f"*{obj}"
+
+    def _read(self, key, obj, path, s):
+        key = self._norm(key, obj, path)
+        if key in s.env:
+            return s.env[key]
+        if key not in self._initial:
+            bits, signed, ct = self._field_info(obj, path)
+            nm = f"{obj}__f__" + "__".join(path) if path else f"{obj}__v"
+            sym = z3.BitVec(nm, BV)
+            self.assumptions += _range(sym, bits, signed)
+            self.extra.append(Param(nm, ct, bits, signed, sym))
+            self._initial[key] = Val(sym, signed)
+        return self._initial[key]
+
+    def _deref_ok(self, obj, s):
+        """Dereferencing NULL is undefined: keep only executions where obj is non-NULL."""
+        if self._leaf_derefs is not None:
+            self._leaf_derefs.add(obj)
+            return [s]
+        nn = self.objs[obj]["null"] == 0
+        st = s.fork(nn)
+        sol = z3.Solver()
+        sol.set("timeout", 2000)
+        sol.add(st.pc)
+        return [] if sol.check() == z3.unsat else [st]
+
+    def call_args(self, test: dict) -> list:
+        """C arguments for one test vector: ints for scalars, {setup, expr} for pointer params."""
+        out = []
+        for p in self.params:
+            if p.ctype != "ptr":
+                out.append(test[p.name])
+                continue
+            o = self.objs[p.name]
+            if test.get(str(p.sym), 0) == 1:
+                out.append({"setup": [], "expr": "0"})
+                continue
+            var = f"pl_o_{p.name}"
+            setup = [f"{o['ctext']} = {{0}};" if o["kind"] == "struct" else f"{o['ctext']} = 0;"]
+            for e in self.extra:
+                if e.name.startswith(f"{p.name}__f__"):
+                    setup.append(f"{var}.{'.'.join(e.name[len(p.name) + 5:].split('__'))} = ({test.get(e.name, 0)});")
+                elif e.name == f"{p.name}__v":
+                    setup.append(f"{var} = ({test.get(e.name, 0)});")
+            out.append({"setup": setup, "expr": f"&{var}"})
+        return out
 
     # ---------- decisions ----------
     def _decision_for(self, node, kind) -> Decision:
@@ -186,7 +333,7 @@ class FuncModel:
 
     # ---------- execution ----------
     def run(self):
-        env = {p.name: Val(p.sym, p.signed) for p in self.params}
+        env = {p.name: (self._ptr_val(p.name) if p.ctype == "ptr" else Val(p.sym, p.signed)) for p in self.params}
         start = State(env, z3.And(*self.assumptions) if self.assumptions else z3.BoolVal(True))
         finals = self._exec(self.func.body, [start])
         self.paths = len(finals)
@@ -203,6 +350,17 @@ class FuncModel:
                 live = [s for s in out if not s.done]
                 done = [s for s in out if s.done]
                 out = done + self._exec(item, live)
+            return out
+        if isinstance(node, c_ast.Decl) and isinstance(node.type, c_ast.PtrDecl):
+            out = []
+            for s in states:
+                if node.init is None:
+                    s.env[node.name] = Val(z3.BitVec(f"uptr_{node.name}", BV), False)  # unmodelled until assigned
+                    out.append(s)
+                    continue
+                for s2, v in self._eval(node.init, s):
+                    s2.env[node.name] = Val(v.e, False, v.obj)
+                    out.append(s2)
             return out
         if isinstance(node, c_ast.Decl):
             out = []
@@ -299,13 +457,30 @@ class FuncModel:
 
     def _eval_decision(self, cond, d: Decision, s):
         """Evaluate a decision's leaves (no short-circuit side effects assumed) and record."""
-        vals = []
+        vals, derefs = [], []
         for lf in d.leaves:
-            res = self._eval(lf.node, s)
+            prev, self._leaf_derefs = self._leaf_derefs, set()
+            try:
+                res = self._eval(lf.node, s)
+            finally:
+                got, self._leaf_derefs = self._leaf_derefs, prev
             if len(res) != 1:
                 raise Unsupported("side effects / branching inside a condition leaf")
             s, v = res[0]
             vals.append(v.e != 0)
+            derefs.append(got)
+        if any(derefs):
+            # a leaf that dereferences p is only defined where p != NULL whenever C evaluates that leaf
+            ev = tree_evaluated(d.tree.t, vals)
+            need = [z3.Implies(ev[k], self.objs[o]["null"] == 0) for k, ds in enumerate(derefs) for o in ds]
+            if prev is not None:
+                prev.update(o for ds in derefs for o in ds)
+            s = s.fork(z3.And(*need))
+            sol = z3.Solver()
+            sol.set("timeout", 2000)
+            sol.add(s.pc)
+            if sol.check() == z3.unsat:
+                return []
         d.occurrences.append(Occurrence(z3.simplify(s.pc), [z3.simplify(v) for v in vals]))
         return [(s, tree_value(d.tree.t, vals))]
 
@@ -320,9 +495,16 @@ class FuncModel:
         if isinstance(n, c_ast.ID):
             if n.name in ("true", "false"):
                 return [(s, Val(z3.BitVecVal(1 if n.name == "true" else 0, BV)))]
+            if n.name not in s.env and n.name in self.types.enum_consts:
+                return [(s, Val(z3.BitVecVal(self.types.enum_consts[n.name], BV)))]
             if n.name not in s.env:
                 raise Unsupported(f"unknown identifier {n.name}")
             return [(s, s.env[n.name])]
+        if isinstance(n, (c_ast.StructRef,)) or (isinstance(n, c_ast.UnaryOp) and n.op == "*"):
+            key, obj, path = self._key(n, s)
+            return [(st, self._read(key, obj, path, st)) for st in self._deref_ok(obj, s)]
+        if isinstance(n, c_ast.Cast) and isinstance(n.to_type.type, c_ast.PtrDecl):
+            return [(s2, Val(v.e, False, v.obj)) for s2, v in self._eval(n.expr, s)]
         if isinstance(n, c_ast.Cast):
             tn = self._typename(n.to_type.type)
             bits, signed = self._tinfo(tn)
@@ -357,6 +539,8 @@ class FuncModel:
             out = []
             for s1, a in self._eval(n.left, s):
                 for s2, b in self._eval(n.right, s1):
+                    if (a.obj or b.obj) and n.op not in ("==", "!="):
+                        raise Unsupported("pointer arithmetic / ordering")
                     out.append((s2, _binop(n.op, a, b)))
             return out
         if isinstance(n, c_ast.Assignment):
@@ -371,12 +555,27 @@ class FuncModel:
         raise Unsupported(f"expression {type(n).__name__}")
 
     def _assign(self, lv, rv, s, post=False):
+        k = self._key(lv, s) if isinstance(lv, (c_ast.StructRef, c_ast.UnaryOp)) else None
+        if k is not None:
+            key, obj, path = k
+            bits, signed, _ = self._field_info(obj, path)
+            key = self._norm(key, obj, path)
+            out = []
+            for st in self._deref_ok(obj, s):
+                old = self._read(key, obj, path, st)
+                for s2, v in self._eval(rv, st):
+                    s2.env[key] = Val(_trunc(v.e, bits, signed), signed)
+                    out.append((s2, old if post else s2.env[key]))
+            return out
         if not isinstance(lv, c_ast.ID):
             raise Unsupported("assignment to non-variable")
         old = s.env.get(lv.name)
         out = []
         for s2, v in self._eval(rv, s):
-            s2.env[lv.name] = Val(v.e, old.signed if old else v.signed)
+            if old is not None and isinstance(old.e, z3.BitVecRef) and (old.obj or v.obj):
+                s2.env[lv.name] = Val(v.e, False, v.obj)
+            else:
+                s2.env[lv.name] = Val(v.e, old.signed if old else v.signed)
             out.append((s2, old if post else s2.env[lv.name]))
         return out
 
@@ -417,6 +616,105 @@ def resolve_typedef(name: str, typedefs: dict, depth: int = 0) -> str:
         seen.add(name)
         name = typedefs[name]
     return name
+
+
+def _range(sym, bits, signed):
+    if bits == 1:
+        return [z3.Or(sym == 0, sym == 1)]
+    if bits < 32:
+        if signed:
+            return [sym >= -(1 << (bits - 1)), sym <= (1 << (bits - 1)) - 1]
+        return [z3.ULE(sym, (1 << bits) - 1)]
+    return []
+
+
+class CTypes:
+    """Struct and enum information of a translation unit (for pointer/struct/enum modelling)."""
+
+    def __init__(self, ast=None):
+        self.tags: dict[str, c_ast.Struct] = {}
+        self.typedef_structs: dict[str, c_ast.Node] = {}
+        self.enum_consts: dict[str, int] = {}
+        self.enum_tags: dict[str, str] = {}
+        self.enum_typedefs: dict[str, str] = {}
+        self._scalar_tds = collect_typedefs(ast) if ast is not None else {}
+        if ast is not None:
+            for n in _walk(ast):
+                if isinstance(n, c_ast.Struct) and n.name and n.decls is not None:
+                    self.tags[n.name] = n
+                if isinstance(n, c_ast.Enum) and n.values is not None:
+                    ut = self._enum_values(n)
+                    if n.name:
+                        self.enum_tags[n.name] = ut
+            for e in ast.ext:
+                if isinstance(e, c_ast.Typedef) and isinstance(e.type, c_ast.TypeDecl):
+                    t = e.type.type
+                    if isinstance(t, (c_ast.Struct, c_ast.Union)):
+                        self.typedef_structs[e.name] = t
+                    elif isinstance(t, c_ast.Enum):
+                        self.enum_typedefs[e.name] = self.enum_type(t)
+
+    def _enum_values(self, n) -> str:
+        cur, neg = -1, False
+        for ev in n.values.enumerators:
+            if ev.value is None:
+                cur += 1
+            else:
+                v = _const_int(ev.value, self.enum_consts)
+                if v is None:
+                    return "int"
+                cur = v
+            self.enum_consts[ev.name] = cur
+            neg = neg or cur < 0
+        # clang/GCC: an enum with no negative enumerators has underlying type unsigned int
+        return "int" if neg else "unsigned int"
+
+    def enum_type(self, n) -> str:
+        if n.values is not None:
+            return self._enum_values(n)
+        return self.enum_tags.get(n.name, "int")
+
+    def struct_of(self, t):
+        """Struct node for a type specifier (struct tag or typedef name), else None. Unions are unsupported."""
+        if isinstance(t, c_ast.Union):
+            raise Unsupported("union")
+        if isinstance(t, c_ast.Struct):
+            node = t if t.decls is not None else self.tags.get(t.name)
+            if node is None:
+                raise Unsupported("incomplete struct type")
+            return node
+        if isinstance(t, c_ast.IdentifierType):
+            nm = " ".join(t.names)
+            seen = set()
+            while nm not in self.typedef_structs and nm not in seen and nm in getattr(self, "_scalar_tds", {}):
+                seen.add(nm)
+                nm = self._scalar_tds[nm]
+            if nm in self.typedef_structs:
+                return self.struct_of(self.typedef_structs[nm])
+        return None
+
+
+def _const_int(n, consts):
+    if isinstance(n, c_ast.Constant) and n.type in ("int", "unsigned int", "long int", "unsigned long int"):
+        try:
+            return int(n.value.rstrip("uUlL"), 0)
+        except ValueError:
+            return None
+    if isinstance(n, c_ast.ID):
+        return consts.get(n.name)
+    if isinstance(n, c_ast.UnaryOp) and n.op in ("-", "+", "~"):
+        v = _const_int(n.expr, consts)
+        return None if v is None else {"-": -v, "+": v, "~": ~v}[n.op]
+    if isinstance(n, c_ast.BinaryOp):
+        a, b = _const_int(n.left, consts), _const_int(n.right, consts)
+        if a is None or b is None:
+            return None
+        ops = {"+": a + b, "-": a - b, "*": a * b, "<<": a << b if 0 <= b < 64 else None, ">>": a >> b if 0 <= b < 64 else None,
+               "|": a | b, "&": a & b, "^": a ^ b}
+        return ops.get(n.op)
+    if isinstance(n, c_ast.Cast):
+        return _const_int(n.expr, consts)
+    return None
 
 
 def collect_typedefs(ast) -> dict:
@@ -514,6 +812,15 @@ def tree_evaluated(t, vals, guard=None, acc=None):
     return acc
 
 
+def parse_c_types(src: str):
+    """Like parse_c, plus CTypes and scalar typedefs of the translation unit."""
+    funcs, lines = parse_c(src)
+    return funcs, lines, _LAST_AST[0]
+
+
+_LAST_AST = [None]
+
+
 def parse_c(src: str):
     parser = c_parser.CParser()
     # strip preprocessor lines but keep line numbering
@@ -524,6 +831,7 @@ def parse_c(src: str):
     clean = "\n".join("" if ln.lstrip().startswith("#") else ln for ln in nocom.splitlines())
     ast = parser.parse(PRELUDE.replace("\n", " ") + "\n#line 1\n" + clean, filename="<src>")
     funcs = [e for e in ast.ext if isinstance(e, c_ast.FuncDef)]
+    _LAST_AST[0] = ast
     return funcs, lines
 
 

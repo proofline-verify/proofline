@@ -37,9 +37,11 @@ python3 -m pytest -q tests
   refactors proved equivalent. The pairs were written by us, so treat this as a demo, not an external benchmark.
 
 ## Honest limits (v0.1)
-Scalar C subset: int/unsigned/short/char/bool/stdint params and locals, arithmetic and bitwise ops, if/else, ternary,
-bounded loops, early return. **Not yet:** pointers, structs, arrays, globals, floats, 64-bit `long`, switch, C++.
-On NASA OSAL this means only 1.5% of functions are analyzable today; pointer/struct support is the next milestone.
+C subset: int/unsigned/short/char/bool/stdint/enum params and locals, arithmetic and bitwise ops, if/else, ternary,
+bounded loops, early return, and pointer-to-struct / pointer-to-scalar params (NULL-or-valid objects; generated vectors
+never dereference NULL; distinct pointer params assumed not to alias). **Not yet:** char/void pointers, arrays, unions,
+globals, floats, 64-bit `long`, switch, calls (stubs), C++. On NASA OSAL 5.4% of functions are analyzable today and
+none of the non-trivial ones (most call other functions); controllable call stubs are the next milestone.
 Loop proofs beyond the unroll bound are labelled `equivalent-bounded`, never `equivalent`.
 Not a qualified tool (DO-330); outputs are review inputs, not certification credit.
 

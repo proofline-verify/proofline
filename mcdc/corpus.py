@@ -207,7 +207,7 @@ def analyze_file(src_path: str, includes: list[str], defines: list[str], unroll:
     """Analyse every function defined in src_path. emit(rec) is called per function (streaming)."""
     from . import harness
     from .mcdc import solve
-    from .symexec import FuncModel, Unsupported, collect_typedefs
+    from .symexec import CTypes, FuncModel, Unsupported, collect_typedefs
     recs = []
 
     def put(rec):
@@ -231,6 +231,7 @@ def analyze_file(src_path: str, includes: list[str], defines: list[str], unroll:
         return recs
     from pycparser import c_ast
     tdefs = collect_typedefs(ast)
+    types = CTypes(ast)
     spans = {c["start"]: c for c in own_funcs}
     parsed = {f.decl.coord.line: f for f in ast.ext if isinstance(f, c_ast.FuncDef) and f.decl.coord}
     dropped_starts = {c["start"]: c for c in dropped}
@@ -248,7 +249,7 @@ def analyze_file(src_path: str, includes: list[str], defines: list[str], unroll:
             if f is None:
                 put({"function": name, "bucket": "parse_failed", "reason": "function not found in AST", "line": start})
                 continue
-            put(_analyze_func(f, c, lines, tdefs, flat_path, unroll, FuncModel, Unsupported, solve, harness))
+            put(_analyze_func(f, c, lines, (tdefs, types), flat_path, unroll, FuncModel, Unsupported, solve, harness))
     return recs
 
 
@@ -256,7 +257,8 @@ def _analyze_func(f, span, lines, tdefs, flat_path, unroll, FuncModel, Unsupport
     t0 = time.time()
     rec = {"function": f.decl.name, "line": span["start"]}
     try:
-        fm = FuncModel(f, lines, unroll=unroll, typedefs=tdefs).run()
+        tdefs, types = tdefs if isinstance(tdefs, tuple) else (tdefs, None)
+        fm = FuncModel(f, lines, unroll=unroll, typedefs=tdefs, types=types).run()
         res = solve(fm, timeout_ms=5000)
     except Unsupported as e:
         return {**rec, "bucket": "unsupported", "reason": _norm_reason(str(e)), "detail": str(e)[:160]}
@@ -273,8 +275,7 @@ def _analyze_func(f, span, lines, tdefs, flat_path, unroll, FuncModel, Unsupport
         return {**rec, "bucket": "solver_unknown", "seconds": round(time.time() - t0, 2)}
     if not fm.order:
         return {**rec, "bucket": "ok_trivial", "seconds": round(time.time() - t0, 2)}
-    names = [p for p, _ in res.params]
-    calls = [(res.func, fm.ret_type, [t[n] for n in names]) for t in res.tests]
+    calls = [(res.func, fm.ret_type, fm.call_args(t)) for t in res.tests]
     try:
         m = harness.measure(flat_path, calls, link_unresolved=True, run_timeout=20)
     except Exception as e:  # noqa: BLE001

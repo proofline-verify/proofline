@@ -19,11 +19,13 @@ def _harness_src(src_path: str, calls: list[tuple[str, str, list[int]]]) -> str:
     # contains stdio's struct definitions (re-including would redefine them).
     lines = [f'#include "{os.path.abspath(src_path)}"', "int printf(const char *, ...);", "int main(void){"]
     for fn, ret, args in calls:
-        a = ", ".join(str(x) if x >= 0 else f"({x})" for x in args)
+        setup = [st for x in args if isinstance(x, dict) for st in x["setup"]]
+        a = ", ".join(x["expr"] if isinstance(x, dict) else (str(x) if x >= 0 else f"({x})") for x in args)
         if ret == "void":
-            lines.append(f'  {fn}({a}); printf("{fn}\\tvoid\\n");')
+            body = f'{fn}({a}); printf("{fn}\\tvoid\\n");'
         else:
-            lines.append(f'  printf("{fn}\\t%lld\\n", (long long){fn}({a}));')
+            body = f'printf("{fn}\\t%lld\\n", (long long){fn}({a}));'
+        lines.append("  { " + " ".join(setup) + (" " if setup else "") + body + " }")
     lines += ["  return 0;", "}"]
     return "\n".join(lines)
 
