@@ -9,7 +9,7 @@ mkdir -p "$S"
 [ -d "$O/.git" ] || git clone -q https://github.com/nasa/osal.git "$O"
 git -C "$O" fetch -q --depth 1 origin "$COMMIT" 2>/dev/null || true
 git -C "$O" checkout -q "$COMMIT"
-cd "$HERE"
+cd "$HERE"; mkdir -p out
 python3 -c "from mcdc.corpus import configure_file; configure_file('$O/osconfig.h.in', '$O/default_config.cmake', '$S/gen/osal/osconfig.h', {'CMAKE_SHARED_LIBRARY_SUFFIX': '.so'})"
 python3 -m mcdc.corpus --root "$O" --name nasa/osal \
   --src 'src/os/shared/src/*.c' --src 'src/os/posix/src/*.c' --src 'src/os/portable/*.c' \
