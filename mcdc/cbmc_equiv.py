@@ -64,6 +64,7 @@ class CbmcResult:
     counterexample: str | None = None
     seconds: float = 0.0
     entry_counterexample: str | None = None  # a difference that needs non-initial entry values of globals
+    bounds: list | None = None  # [unwind, pointer-buffer elements] of the attempt the verdict comes from
 
 
 class Unsupported(Exception):
@@ -823,7 +824,8 @@ def _check(old_path, new_path, func, flags, extra, unwind, timeout, escalate=Tru
             r2, vac2 = None, True
         finally:
             _ENTRY["nondet"] = False
-        if r2 is not None and not vac2 and r2.verdict == res.verdict:
+        checked = r2 is not None and not vac2 and r2.verdict == res.verdict
+        if checked:
             res = r2  # same verdict for every entry state: the stronger statement
         elif r2 is not None and r2.verdict == "different":
             res.note = ((res.note + "; ") if res.note else "") + (
@@ -832,7 +834,7 @@ def _check(old_path, new_path, func, flags, extra, unwind, timeout, escalate=Tru
             res.entry_counterexample = r2.counterexample
         if r2 is not None and r2.verdict == "different":
             res.note = res.note.replace("; see entry values)", ")")
-        else:
+        elif not checked:
             res.assumptions = res.assumptions + [f"not checked from arbitrary entry values of globals ({(r2.verdict + ': ' + r2.note[:80]) if r2 else 'error'})"]
     elif free and res is not None and res.verdict in ("proven", "bounded") and entry_check:
         res.assumptions = res.assumptions + ["not checked from arbitrary entry values of globals (time budget used)"]
@@ -842,6 +844,8 @@ def _check(old_path, new_path, func, flags, extra, unwind, timeout, escalate=Tru
         res.note = (f"was {res.verdict} for return value, memory and globals, but the function writes output "
                     f"({', '.join(outs[:4])}), which is not compared")
         res.verdict = "inconclusive"
+    if res is not None:
+        res.bounds = list(res_bounds)
     return res
 
 
@@ -1126,11 +1130,91 @@ def _old_ub(old_text, new_text, defs_n, globs, func, ret, params, recs, data, td
     return out.returncode == -4 and "pl_phase1" not in out.stdout  # SIGILL from a trap, inside the original
 
 
-def random_compare(old_path, new_path, func, flags=(), extra=(), n=10000, seed=0, timeout=900):
+def coverage(old_path, new_path, func, flags=(), extra=(), unwind=8, elems=PTR_ELEMS, timeout=120):
+    """Anti-vacuity evidence for an equivalence verdict: which parts of a function the comparison can reach on
+    executions where the ORIGINAL returned normally. Builds the same harness goto program as an equivalence attempt
+    with these bounds (original's memory-safety checks turned into assumptions, entry state = initial globals, pointer
+    buffers of `elems` elements, loops unwound `unwind` times without unwinding assertions) and runs
+    `cbmc --cover location`, counting only the location goals of the NEW version's function. The new version is
+    called after the original has returned, so every assumption made during the original's call (inputs with
+    undefined behaviour excluded) already constrains those goals; CBMC checks a cover goal against the assumptions
+    met before it, which is why goals inside the original itself would be reported reachable on executions that the
+    harness later excludes. Call it with the original as BOTH versions to get the original's coverage.
+    Returns {"goals", "covered", "uncovered": [source lines], "error"} (goals/covered count source lines of the new
+    version's function); error is set when no answer was obtained."""
+    _typedefs().clear()
+    flags, extra = list(flags), list(extra)
+    try:
+        old_text, new_text = _flatten(old_path, flags), _flatten(new_path, flags)
+        ao, an = _ast(old_text), _ast(new_text)
+        ro, po, go, so, vo = _summary(ao, func)
+        rn, pn, gn, sn, vn = _summary(an, func)
+        if vo or vn:
+            raise Unsupported("variadic function")
+        po = [(n, _norestrict(t)) for n, t in po]
+        pn = [(n, _norestrict(t)) for n, t in pn]
+        _ADAPT.clear()
+        _ENTRY["nondet"] = False
+        _ADAPT.update(_adapt_signature(func, ro, po, rn, pn))
+        if sorted(go) != sorted(gn):
+            raise Unsupported("the two versions define different globals")
+        recs = _records(ao)
+        new_text = _unstatic(new_text, an, func)
+        try:
+            old_cb, new_cb = _flatten(old_path, flags, PP), _unstatic_text(_flatten(new_path, flags, PP), func)
+        except Unsupported:
+            old_cb, new_cb = old_text, new_text
+        defs_n, _ = _defined_symbols(new_text, flags)
+        harness, _, _ = _harness(func, ro, po, go, recs, elems=elems)
+        # drop the output comparisons: their "difference" locations are cover goals too, and proving those
+        # unreachable is the full equivalence problem (minutes for a multiplication); they are not counted anyway
+        harness = re.sub(r"if \(.*\) pl_diff \|= (\d+);", r"if (0) pl_diff |= \1;", harness)
+        with tempfile.TemporaryDirectory(prefix="pl_cover_") as td:
+            fo, fn = os.path.join(td, "old.c"), os.path.join(td, "new.c")
+            open(fo, "w").write("#define main pl_old_main\n" + old_cb + "\n" + harness)
+            open(fn, "w").write(_new_tu(new_cb, defs_n, go, recs))
+            gb = _link(fo, fn, extra, td)
+            lib = ",".join(f"{f}.{i}:1000000" for f in ("memcpy", "memcmp", "memset", "memmove", "__builtin_memcpy",
+                                                         "__builtin_memset") for i in range(2))
+            cmd = [CBMC, gb, "--cover", "location", "--unwind", str(unwind), "--unwindset", lib, "--json-ui",
+                   "--no-self-loops-to-assumptions", "--object-bits", "12"]
+            src_lines = open(fn).read().splitlines()
+            try:
+                p = run_group(cmd, timeout, mem=CBMC_MEM)
+            except subprocess.TimeoutExpired:
+                return {"goals": None, "covered": None, "uncovered": [], "error": "timeout"}
+    except Unsupported as e:
+        return {"goals": None, "covered": None, "uncovered": [], "error": str(e)[:200]}
+    try:
+        msgs = json.loads(p.stdout)
+    except json.JSONDecodeError:
+        return {"goals": None, "covered": None, "uncovered": [], "error": "cbmc: " + ((p.stderr or p.stdout).strip().splitlines() or ["no output"])[-1][:160]}
+    goals = [g for m in msgs if isinstance(m, dict) for g in (m.get("goals") or [])]
+    mine = [g for g in goals if (g.get("sourceLocation") or {}).get("function") == f"pl_n_{func}"
+            and os.path.basename((g.get("sourceLocation") or {}).get("file", "")) == "new.c"]
+    if not mine:
+        return {"goals": 0, "covered": 0, "uncovered": [], "error": "no coverage goals in the function"}
+    # per source line: goto conversion leaves statically dead jumps (e.g. the "goto end-of-else" after a `return` in
+    # an if-branch) whose location goals can never be covered; they share the line of the reachable statement, so a
+    # line counts as uncovered only when none of its goals is covered
+    by_line = {}
+    for g in mine:
+        ln = int((g.get("sourceLocation") or {}).get("line", 0))
+        by_line[ln] = by_line.get(ln, False) or g.get("status") == "satisfied"
+    nums = sorted(ln for ln, cov in by_line.items() if not cov)
+    lines = [src_lines[i - 1].strip()[:120] if 0 < i <= len(src_lines) else f"line {i}" for i in nums]
+    return {"goals": len(by_line), "covered": len(by_line) - len(nums), "uncovered": lines, "error": None}
+
+
+def random_compare(old_path, new_path, func, flags=(), extra=(), n=10000, seed=0, timeout=900, elems=PTR_ELEMS):
     """Native random differential test of the same harness (evidence, not a proof): n biased random inputs, each run
     in a forked child of one sandboxed process (fresh globals per input). Inputs on which the original does not return
     normally are skipped. Built with -fwrapv (CBMC's overflow semantics) and -fsanitize=bounds (out-of-bounds array
-    indexing traps instead of reading the other version's memory)."""
+    indexing traps instead of reading the other version's memory).
+    elems: pointer-parameter buffer length. With the default (4, CBMC's first bound), a function that accesses more
+    elements than that through a pointer parameter reads and writes past its buffer into the other version's buffer
+    (not trapped: -fsanitize=bounds only checks array indexing), which shows up as differences between identical
+    versions; pass a length at least as large as the function's accesses (e.g. 256) for a meaningful result."""
     _typedefs().clear()
     flags, extra = list(flags), list(extra)
     old_text, new_text = _flatten(old_path, flags), _flatten(new_path, flags)
@@ -1146,7 +1230,7 @@ def random_compare(old_path, new_path, func, flags=(), extra=(), n=10000, seed=0
     defs_n, _ = _defined_symbols(new_text, flags)
     with tempfile.TemporaryDirectory(prefix="pl_rand_") as td:
         exe = _native_build(old_text, new_text, defs_n, go, func, ro, po, recs, td, extra, "random",
-                            cflags=("-fwrapv", "-fsanitize=bounds", "-fsanitize-trap=bounds"))
+                            cflags=("-fwrapv", "-fsanitize=bounds", "-fsanitize-trap=bounds"), elems=elems)
         if exe is None:
             return {"error": "random harness did not build"}
         try:
@@ -1175,15 +1259,22 @@ def main(argv=None):
     ap.add_argument("--extra", action="append", default=[], help="shared source linked once for both versions")
     ap.add_argument("--unwind", type=int, default=8)
     ap.add_argument("-f", dest="flag", action="append", default=[], help="other preprocessor flag (repeatable)")
-    ap.add_argument("--timeout", type=int, default=120)
+    ap.add_argument("--timeout", type=int, default=None, help="seconds (default 120; --random: 900)")
     ap.add_argument("--random", type=int, help="instead of checking: native random differential test with N inputs")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--elems", type=int, default=PTR_ELEMS, help="pointer buffer length for --random / --coverage")
+    ap.add_argument("--coverage", action="store_true", help="instead of checking: location coverage of the original "
+                    "function under the harness assumptions (anti-vacuity evidence)")
     a = ap.parse_args(argv)
     flags = [f"-I{i}" for i in a.inc] + [f"-D{d}" for d in a.defs] + a.flag
     if a.random:
-        print(json.dumps(random_compare(a.old, a.new, a.func, flags, a.extra, a.random, a.seed), indent=1))
+        print(json.dumps(random_compare(a.old, a.new, a.func, flags, a.extra, a.random, a.seed,
+                                          timeout=a.timeout or 900, elems=a.elems), indent=1))
         return
-    print(json.dumps(asdict(check(a.old, a.new, a.func, flags, a.extra, a.unwind, a.timeout)), indent=1))
+    if a.coverage:
+        print(json.dumps(coverage(a.old, a.new, a.func, flags, a.extra, a.unwind, a.elems, a.timeout or 120), indent=1))
+        return
+    print(json.dumps(asdict(check(a.old, a.new, a.func, flags, a.extra, a.unwind, a.timeout or 120)), indent=1))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,16 @@
+{"id": "bb/blake2b/u128_increment", "share": 0.7603, "rdiff": 0, "rerr": null, "cov8": [3, 3, null], "cov33": [3, 3, null], "unc8": [], "unc33": []}
+{"id": "bb/ccmac/urand01", "share": 1.0, "rdiff": 0, "rerr": null, "cov8": [1, 1, null], "cov33": [1, 1, null], "unc8": [], "unc33": []}
+{"id": "bb/fft-int/fix_mpy", "share": 1.0, "rdiff": 0, "rerr": null, "cov8": [1, 1, null], "cov33": [1, 1, null], "unc8": [], "unc33": []}
+{"id": "bb/fft-int/iscale", "share": 0.9954, "rdiff": 0, "rerr": null, "cov8": [1, 1, null], "cov33": [1, 1, null], "unc8": [], "unc33": []}
+{"id": "bb/graph-tests/addEdge_DFS", "share": 0.0, "rdiff": 0, "rerr": null, "cov8": [1, 1, null], "cov33": [1, 1, null], "unc8": [], "unc33": []}
+{"id": "bb/graph-tests/isEmpty", "share": 0.7488, "rdiff": 0, "rerr": null, "cov8": [4, 4, null], "cov33": [4, 4, null], "unc8": [], "unc33": []}
+{"id": "bb/graph-tests/isStackEmpty", "share": 1.0, "rdiff": 0, "rerr": null, "cov8": [1, 1, null], "cov33": [1, 1, null], "unc8": [], "unc33": []}
+{"id": "bb/knapsack/max", "share": 1.0, "rdiff": 0, "rerr": null, "cov8": [4, 4, null], "cov33": [4, 4, null], "unc8": [], "unc33": []}
+{"id": "bb/longdiv/sub", "share": 0.7453, "rdiff": 0, "rerr": null, "cov8": [4, 4, null], "cov33": [4, 4, null], "unc8": [], "unc33": []}
+{"id": "bb/minspan/minVal", "share": 0.5569, "rdiff": 0, "rerr": null, "cov8": [0, 7, null], "cov33": [7, 7, null], "unc8": ["int32_t min = -1;", "for (int i = 0; i < V; i++)", "if ((distVal > dist[i]) && (!known[i]))", "distVal = dist[i];", "}", "known[min] = 1;", "return min;"], "unc33": []}
+{"id": "bb/pascal/num_digits", "share": 1.0, "rdiff": 0, "rerr": null, "cov8": [4, 4, null], "cov33": [4, 4, null], "unc8": [], "unc33": []}
+{"id": "bb/rabinkarp-search/search", "share": null, "rdiff": null, "rerr": "hard timeout (300s)", "cov8": [11, 11, null], "cov33": [11, 11, null], "unc8": [], "unc33": []}
+{"id": "bb/rand-test/bad_rand", "share": 1.0, "rdiff": 0, "rerr": null, "cov8": [1, 1, null], "cov33": [1, 1, null], "unc8": [], "unc33": []}
+{"id": "bb/tetris-sim/aggregate_height", "share": 0.7487, "rdiff": 0, "rerr": null, "cov8": [0, 3, null], "cov33": [3, 3, null], "unc8": ["int sum = 0;", "for (int i = 0; i < 10; i++)", "sum += heights[i];"], "unc33": []}
+{"id": "bb/vectors-3d/dot_prod", "share": 0.5619, "rdiff": 0, "rerr": null, "cov8": [1, 1, null], "cov33": [1, 1, null], "unc8": [], "unc33": []}
+{"id": "bb/weekday/dayOfWeek", "share": 0.0015, "rdiff": 0, "rerr": null, "cov8": [1, 1, null], "cov33": [1, 1, null], "unc8": [], "unc33": []}

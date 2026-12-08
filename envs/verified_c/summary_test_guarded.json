@@ -1,0 +1,176 @@
+{
+ "trivial": {
+  "graded": 45,
+  "verdicts": {
+   "bounded": 16,
+   "proven": 21,
+   "inconclusive": 2,
+   "vacuous": 6
+  },
+  "compiled": 45,
+  "decided": 37,
+  "decided_pct_of_compiled": 82.2,
+  "decided_pct_incl_compile_errors": 82.2,
+  "median_s": 5.22,
+  "p90_s": 30.69,
+  "tasks": 45,
+  "rejected_by_differential_stage": 0,
+  "tests_pass_decided": 0,
+  "tests_pass_but_different": 0,
+  "false_accept_pct_of_tests": null
+ },
+ "mutant": {
+  "graded": 110,
+  "verdicts": {
+   "different": 92,
+   "bounded": 3,
+   "vacuous": 7,
+   "inconclusive": 8
+  },
+  "compiled": 110,
+  "decided": 95,
+  "decided_pct_of_compiled": 86.4,
+  "decided_pct_incl_compile_errors": 86.4,
+  "median_s": 2.47,
+  "p90_s": 38.83,
+  "tasks": 36,
+  "rejected_by_differential_stage": 68,
+  "tests_pass_decided": 13,
+  "tests_pass_but_different": 10,
+  "false_accept_pct_of_tests": 76.9
+ },
+ "sk2": {
+  "graded": 166,
+  "verdicts": {
+   "compile_error": 115,
+   "proven": 24,
+   "different": 14,
+   "bounded": 11,
+   "vacuous": 2
+  },
+  "compiled": 51,
+  "decided": 49,
+  "decided_pct_of_compiled": 96.1,
+  "decided_pct_incl_compile_errors": 98.8,
+  "median_s": 3.11,
+  "p90_s": 27.59,
+  "tasks": 26,
+  "rejected_by_differential_stage": 14,
+  "tests_pass_decided": 35,
+  "tests_pass_but_different": 0,
+  "false_accept_pct_of_tests": 0.0
+ },
+ "all": {
+  "graded": 321,
+  "verdicts": {
+   "bounded": 30,
+   "different": 106,
+   "compile_error": 115,
+   "proven": 45,
+   "vacuous": 15,
+   "inconclusive": 10
+  },
+  "compiled": 206,
+  "decided": 181,
+  "decided_pct_of_compiled": 87.9,
+  "decided_pct_incl_compile_errors": 92.2,
+  "median_s": 3.29,
+  "p90_s": 33.25,
+  "tasks": 45,
+  "rejected_by_differential_stage": 82,
+  "tests_pass_decided": 48,
+  "tests_pass_but_different": 10,
+  "false_accept_pct_of_tests": 20.8
+ },
+ "accept_side": {
+  "population": 161,
+  "with_program_test": 132,
+  "graders": {
+   "test-only (accept if the program's own test passes)": {
+    "accepts": 53,
+    "non_equivalent": 10,
+    "pct": 18.9,
+    "examples": [
+     "bb/aes/inv_mix_columns:m2",
+     "bb/aes/inv_sub_bytes:m0",
+     "bb/aes/mix_columns:m3",
+     "bb/audio-codec/encode:m1",
+     "bb/checkers/movable_checker:m1",
+     "bb/checkers/movable_checker:m3"
+    ]
+   },
+   "fuzz-only (accept if the native differential stage and the 10,000-input random test find nothing)": {
+    "accepts": 71,
+    "non_equivalent": 18,
+    "pct": 25.4,
+    "examples": [
+     "bb/audio-codec/encode:m1",
+     "bb/audio-codec/encode:m2",
+     "bb/audio-codec/encode:m3",
+     "bb/bit-kernels/count_bits_table:m1",
+     "bb/checkers/movable_checker:m2",
+     "bb/checkers/movable_checker:m3"
+    ]
+   },
+   "ours, default (accept proven or bounded)": {
+    "accepts": 38,
+    "non_equivalent": 0,
+    "pct": 0.0,
+    "examples": []
+   },
+   "ours, strict (accept proven only)": {
+    "accepts": 24,
+    "non_equivalent": 0,
+    "pct": 0.0,
+    "examples": []
+   },
+   "with_program_test_fails/all": {
+    "test-only (accept if the program's own test passes)": {
+     "accepts": 53,
+     "non_equivalent": 10
+    },
+    "fuzz-only (accept if the native differential stage and the 10,000-input random test find nothing)": {
+     "accepts": 71,
+     "non_equivalent": 25
+    },
+    "ours, default (accept proven or bounded)": {
+     "accepts": 38,
+     "non_equivalent": 0
+    },
+    "ours, strict (accept proven only)": {
+     "accepts": 24,
+     "non_equivalent": 0
+    }
+   },
+   "with_program_test_fails/excluding_degenerate": {
+    "test-only (accept if the program's own test passes)": {
+     "accepts": 53,
+     "non_equivalent": 10
+    },
+    "fuzz-only (accept if the native differential stage and the 10,000-input random test find nothing)": {
+     "accepts": 50,
+     "non_equivalent": 7
+    },
+    "ours, default (accept proven or bounded)": {
+     "accepts": 38,
+     "non_equivalent": 0
+    },
+    "ours, strict (accept proven only)": {
+     "accepts": 24,
+     "non_equivalent": 0
+    }
+   }
+  },
+  "budget_s": {
+   "ours_median": 2.97,
+   "ours_p90": 34.21,
+   "random_test_median": 2.62
+  }
+ },
+ "potential_grader_errors": [],
+ "mutants_accepted": {
+  "n": 3,
+  "random_checked": 3,
+  "random_no_diff": 3
+ }
+}

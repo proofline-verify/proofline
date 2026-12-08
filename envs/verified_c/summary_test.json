@@ -1,0 +1,273 @@
+{
+ "trivial": {
+  "graded": 45,
+  "verdicts": {
+   "bounded": 17,
+   "proven": 27,
+   "inconclusive": 1
+  },
+  "compiled": 45,
+  "decided": 44,
+  "decided_pct_of_compiled": 97.8,
+  "decided_pct_incl_compile_errors": 97.8,
+  "median_s": 2.02,
+  "p90_s": 26.6,
+  "tasks": 45,
+  "rejected_by_differential_stage": 0,
+  "tests_pass_decided": 0,
+  "tests_pass_but_different": 0,
+  "false_accept_pct_of_tests": null
+ },
+ "mutant": {
+  "graded": 110,
+  "verdicts": {
+   "different": 92,
+   "bounded": 4,
+   "proven": 9,
+   "inconclusive": 5
+  },
+  "compiled": 110,
+  "decided": 105,
+  "decided_pct_of_compiled": 95.5,
+  "decided_pct_incl_compile_errors": 95.5,
+  "median_s": 2.46,
+  "p90_s": 38.83,
+  "tasks": 36,
+  "rejected_by_differential_stage": 68,
+  "tests_pass_decided": 14,
+  "tests_pass_but_different": 10,
+  "false_accept_pct_of_tests": 71.4
+ },
+ "sk2": {
+  "graded": 166,
+  "verdicts": {
+   "compile_error": 115,
+   "proven": 24,
+   "different": 14,
+   "bounded": 13
+  },
+  "compiled": 51,
+  "decided": 51,
+  "decided_pct_of_compiled": 100.0,
+  "decided_pct_incl_compile_errors": 100.0,
+  "median_s": 1.15,
+  "p90_s": 25.7,
+  "tasks": 26,
+  "rejected_by_differential_stage": 14,
+  "tests_pass_decided": 37,
+  "tests_pass_but_different": 0,
+  "false_accept_pct_of_tests": 0.0
+ },
+ "all": {
+  "graded": 321,
+  "verdicts": {
+   "bounded": 34,
+   "different": 106,
+   "compile_error": 115,
+   "proven": 60,
+   "inconclusive": 6
+  },
+  "compiled": 206,
+  "decided": 200,
+  "decided_pct_of_compiled": 97.1,
+  "decided_pct_incl_compile_errors": 98.1,
+  "median_s": 1.75,
+  "p90_s": 32.11,
+  "tasks": 45,
+  "rejected_by_differential_stage": 82,
+  "tests_pass_decided": 51,
+  "tests_pass_but_different": 10,
+  "false_accept_pct_of_tests": 19.6
+ },
+ "accept_side": {
+  "population": 161,
+  "with_program_test": 132,
+  "graders": {
+   "test-only (accept if the program's own test passes)": {
+    "accepts": 53,
+    "non_equivalent": 10,
+    "pct": 18.9,
+    "examples": [
+     "bb/aes/inv_mix_columns:m2",
+     "bb/aes/inv_sub_bytes:m0",
+     "bb/aes/mix_columns:m3",
+     "bb/audio-codec/encode:m1",
+     "bb/checkers/movable_checker:m1",
+     "bb/checkers/movable_checker:m3"
+    ]
+   },
+   "fuzz-only (accept if the native differential stage and the 10,000-input random test find nothing)": {
+    "accepts": 71,
+    "non_equivalent": 18,
+    "pct": 25.4,
+    "examples": [
+     "bb/audio-codec/encode:m1",
+     "bb/audio-codec/encode:m2",
+     "bb/audio-codec/encode:m3",
+     "bb/bit-kernels/count_bits_table:m1",
+     "bb/checkers/movable_checker:m2",
+     "bb/checkers/movable_checker:m3"
+    ]
+   },
+   "ours, default (accept proven or bounded)": {
+    "accepts": 50,
+    "non_equivalent": 0,
+    "pct": 0.0,
+    "examples": []
+   },
+   "ours, strict (accept proven only)": {
+    "accepts": 33,
+    "non_equivalent": 0,
+    "pct": 0.0,
+    "examples": []
+   },
+   "with_program_test_fails/all": {
+    "test-only (accept if the program's own test passes)": {
+     "accepts": 53,
+     "non_equivalent": 10
+    },
+    "fuzz-only (accept if the native differential stage and the 10,000-input random test find nothing)": {
+     "accepts": 71,
+     "non_equivalent": 25
+    },
+    "ours, default (accept proven or bounded)": {
+     "accepts": 50,
+     "non_equivalent": 6
+    },
+    "ours, strict (accept proven only)": {
+     "accepts": 33,
+     "non_equivalent": 6
+    }
+   },
+   "with_program_test_fails/excluding_degenerate": {
+    "test-only (accept if the program's own test passes)": {
+     "accepts": 53,
+     "non_equivalent": 10
+    },
+    "fuzz-only (accept if the native differential stage and the 10,000-input random test find nothing)": {
+     "accepts": 50,
+     "non_equivalent": 7
+    },
+    "ours, default (accept proven or bounded)": {
+     "accepts": 41,
+     "non_equivalent": 0
+    },
+    "ours, strict (accept proven only)": {
+     "accepts": 24,
+     "non_equivalent": 0
+    }
+   }
+  },
+  "budget_s": {
+   "ours_median": 1.69,
+   "ours_p90": 32.15,
+   "random_test_median": 2.62
+  }
+ },
+ "potential_grader_errors": [
+  {
+   "why": "native random differential found a difference",
+   "task": "bb/aes/add_round_key",
+   "kind": "trivial",
+   "cid": "rename-all",
+   "verdict": "bounded",
+   "random": {
+    "error": null,
+    "first": "0000002f7c04fc7304bd status 26112",
+    "runs": 10000,
+    "ok": 22,
+    "diff": 5568,
+    "ptrmod": 0,
+    "skipped": 4410,
+    "newfail": 0
+   }
+  },
+  {
+   "why": "native random differential found a difference",
+   "task": "bb/aes/inv_mix_columns",
+   "kind": "trivial",
+   "cid": "rename-all",
+   "verdict": "bounded",
+   "random": {
+    "error": null,
+    "first": "0600b40972 status 26112",
+    "runs": 10000,
+    "ok": 28,
+    "diff": 7478,
+    "ptrmod": 0,
+    "skipped": 2494,
+    "newfail": 0
+   }
+  },
+  {
+   "why": "native random differential found a difference",
+   "task": "bb/aes/mix_columns",
+   "kind": "trivial",
+   "cid": "rename-all",
+   "verdict": "bounded",
+   "random": {
+    "error": null,
+    "first": "0600b40972 status 26112",
+    "runs": 10000,
+    "ok": 28,
+    "diff": 7478,
+    "ptrmod": 0,
+    "skipped": 2494,
+    "newfail": 0
+   }
+  },
+  {
+   "why": "program test fails",
+   "task": "bb/life/getLeft",
+   "kind": "mutant",
+   "cid": "m0",
+   "verdict": "proven",
+   "desc": "arith: x - 1 -> x + 1"
+  },
+  {
+   "why": "program test fails",
+   "task": "bb/life/getRight",
+   "kind": "mutant",
+   "cid": "m0",
+   "verdict": "proven",
+   "desc": "arith: x + 1 -> x - 1"
+  },
+  {
+   "why": "program test fails",
+   "task": "bb/life/getUp",
+   "kind": "mutant",
+   "cid": "m0",
+   "verdict": "proven",
+   "desc": "arith: y - 1 -> y + 1"
+  },
+  {
+   "why": "program test fails",
+   "task": "bb/life/getUp",
+   "kind": "mutant",
+   "cid": "m1",
+   "verdict": "proven",
+   "desc": "const: 1 -> 2"
+  },
+  {
+   "why": "program test fails",
+   "task": "bb/life/getUpLeft",
+   "kind": "mutant",
+   "cid": "m2",
+   "verdict": "proven",
+   "desc": "arith: y - 1 -> y + 1"
+  },
+  {
+   "why": "program test fails",
+   "task": "bb/life/getUpRight",
+   "kind": "mutant",
+   "cid": "m1",
+   "verdict": "proven",
+   "desc": "arith: x + 1 -> x - 1"
+  }
+ ],
+ "mutants_accepted": {
+  "n": 13,
+  "random_checked": 13,
+  "random_no_diff": 13
+ }
+}

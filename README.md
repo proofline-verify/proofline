@@ -90,6 +90,22 @@ Evidence so far: on 2,976 public LLM-written rewrites of C functions (SK2Decompi
 behaviour differences (22 distinct functions) were confirmed by native execution and re-checked as valid under C
 semantics; 18 of them (7 distinct functions) pass the programs' own tests. Details below.
 
+## New: a verified C rewrite environment for RL and evaluation
+
+[`envs/verified_c`](envs/verified_c/README.md) holds 61 tasks: rewrite a C function for performance or readability, or
+turn decompiler output back into source. The reward is the equivalence check above, not tests: a natively confirmed,
+semantically valid counterexample gives 0; a proof (or a proof within stated bounds, flagged) gives 1; anything
+undecided or vacuous gives no reward rather than a pass. It loads with the
+[verifiers](https://github.com/PrimeIntellect-ai/verifiers) library (`load_environment()`).
+
+On the 45-task test split, none of the candidates this grader accepted is known to be wrong (0 of 38, or 0 of 24 when
+only proofs count). For comparison, a grader based on random differential testing accepted 71, of which 25 were wrong,
+and the programs' own tests accepted 53, of which 10 were wrong. The samples are small, the random-testing baseline
+ran on a smaller budget, and the test split is not fully held-out (a flaw found there led to the grader's anti-vacuity
+guard; see [results.md](envs/verified_c/results.md)). The supported claim is "fewer false accepts at comparable
+compute on this benchmark", not "finds more bugs": random testing finds most differences faster. Third-party code
+in the tasks is listed in [THIRD_PARTY_NOTICES.md](envs/verified_c/THIRD_PARTY_NOTICES.md).
+
 ## Feedback
 Ran it on your code? Tell us what happened, including "it said unsupported for everything":
 [open an issue](https://github.com/proofline-verify/proofline/issues/new/choose) (templates for bug reports, "I ran
