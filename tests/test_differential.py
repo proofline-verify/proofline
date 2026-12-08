@@ -62,3 +62,28 @@ def test_equal_buffer_functions_give_evidence(tmp_path):
     new = "int sum(const int *a, int n) { int s = 0; while (n-- > 0) s += a[n] & 255; return s; }\n"
     d = differential(*_pair(tmp_path, old, new), "sum")
     assert d[0] == "same" and d[1] > 100
+
+
+@pytest.mark.skipif(not shutil.which("cbmc"), reason="cbmc not installed")
+def test_difference_only_through_signed_overflow_of_the_original_is_not_reported(tmp_path):
+    # original: x + 1 overflows at INT_MAX (undefined); the rewrite guards it. Only that input differs.
+    old = "int up(int x) { return x + 1 < 0 ? 0 : 1; }\n"   # wraps to negative only at INT_MAX (undefined in C)
+    new = "int up(int x) { return x < -1 ? 0 : 1; }\n"
+    r = C.check(*_pair(tmp_path, old, new), "up", timeout=60)
+    assert r.verdict == "inconclusive" and "undefined behaviour" in r.note
+
+
+def test_rewrite_crash_after_original_returns_is_a_difference(tmp_path):
+    old = "int g(int x) { return x & 1; }\n"
+    new = "int g(int x) { volatile int *q = 0; if (x > 2) return *q; return x & 1; }\n"
+    d = differential(*_pair(tmp_path, old, new), "g")
+    assert d and d[0] == "diff" and d[4] == "crash", d
+    r = C.validate(*_pair(tmp_path, old, new), "g", d[2])
+    assert r.status == "valid" and r.new_ub, r
+
+
+def test_cpu_timer_in_rewrite_is_not_a_crash(tmp_path):
+    # n = INT_MAX makes each version run ~2^31 iterations: the CPU timer can fire inside the rewrite; that is a
+    # resource limit, not a behaviour change
+    d = differential(*_pair(tmp_path, OLD, OLD.replace("s += 1", "s = s + 1")), "cnt")
+    assert d is not None and d[0] == "same", d

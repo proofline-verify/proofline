@@ -36,7 +36,7 @@ runs:
       run: |
         sudo apt-get update -q >/dev/null && sudo apt-get install -y -q clang-18 cbmc >/dev/null
         sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
-        python -m pip install -q z3-solver pycparser
+        python -m pip install -q z3-solver 'pycparser<3'
     - name: Check changed functions
       shell: bash
       env:

@@ -1,0 +1,39 @@
+name: Bug or wrong verdict
+description: A crash, an error, or a verdict you believe is wrong
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A wrong verdict is the most useful report we can get. See CONTRIBUTING.md for what makes one reproducible.
+        Post only code you are allowed to share publicly.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What happened
+      options:
+        - "proven or bounded, but the two versions behave differently"
+        - "different, but the two versions behave the same on that input"
+        - "crash / internal error / traceback"
+        - "unsupported or inconclusive with a reason that looks wrong"
+        - "install or setup problem"
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command and full output
+      description: The exact command, and the report or traceback, unedited.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: code
+    attributes:
+      label: Old and new version of the function
+      description: Smallest code that shows it, or a public commit link (repo + base + head). For a wrong `different`, the input from the report and the output you observe when you run both versions on it.
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: Output of `proofline doctor` (or OS, clang and cbmc versions), and how you installed (pipx / pip / Docker / Action)

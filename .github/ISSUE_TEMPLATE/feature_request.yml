@@ -1,0 +1,17 @@
+name: Feature request
+description: A C construct, workflow or output you need
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you are trying to do
+      description: The problem first, then the solution you have in mind if any
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Example
+      description: A function (old and new version) or the `unsupported` reason that blocks you
+      render: c

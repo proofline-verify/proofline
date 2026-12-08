@@ -16,6 +16,7 @@ from .alive_equiv import CLANG, INT_TYPES, _run, _signature
 
 DIFF_N = 20000
 BUDGET = 10  # CPU seconds (the sandbox kills at 20) for the native comparison; the calls made in that time are reported
+DIFF_ELEMS = 256  # buffer length (elements) in the native differential
 UBSAN = ["-fsanitize=undefined", "-fno-sanitize=vptr,function", "-fsanitize-minimal-runtime", "-fsanitize-recover=all"]
 
 
@@ -103,8 +104,13 @@ H(float_cast_overflow) H(invalid_builtin) H(function_type_mismatch) H(cfi_check_
 static volatile long K;
 static int RF = 1;  /* results go to a private copy of stdout; the functions' own output is discarded */
 static volatile int DONE;
-static void trap(int sig) {{ char m[48]; int l = snprintf(m, sizeof m, "SAME %ld\\n", K); write(RF, m, l); _exit(0); }}
-static void at_exit(void) {{ if (!DONE) trap(0); }}  /* a version called exit(): stop, no claim */
+static volatile int INNEW; static volatile long long RA; static char ARGS[16384];
+/* a trap or exit() while the rewrite runs, after the original returned on the same input: a behaviour change
+   (reported as "crash"; its validity is then decided by the semantic check); the CPU timer (SIGVTALRM) and anything
+   outside the rewrite's call: stop, no claim */
+static void trap(int sig) {{ char m[48 + sizeof ARGS]; int l = INNEW && sig != SIGVTALRM ? snprintf(m, sizeof m, "DIFF %ld %lld crash%s\\n", K, RA, ARGS)
+                                                    : snprintf(m, sizeof m, "SAME %ld\\n", K); write(RF, m, l); _exit(0); }}
+static void at_exit(void) {{ if (!DONE) trap(0); }}  /* exit(): in the original, stop (no claim); in the rewrite, a change */
 static const long long B[] = {{0, 1, -1, 2, -2, 7, 10, 31, 32, 100, 127, -128, 255, 1000, 65535, 2147483647LL, -2147483648LL}};
 static const int ES[] = {sizes}, IP[] = {isptr}, SG[] = {signed};
 static unsigned char *reg[2][NP], *in[NP];
@@ -135,7 +141,7 @@ int main(void) {{
     K = k;
     if ((k & 7) == 0 && clock() > {BUDGET} * (long)CLOCKS_PER_SEC) {{ DONE = 1; dprintf(RF, "SAME %ld\\n", k); return 0; }}
     /* buffers: always 256 elements (functions on fixed-size arrays read a whole block); sizes/indexes stay small */
-    int len = 256, lim = (int[]){{4, 16, 64, 256}}[k < 1000 ? k % 4 : nx() % 4];
+    int len = {DIFF_ELEMS}, lim = (int[]){{4, 16, 64, 256}}[k < 1000 ? k % 4 : nx() % 4];
     for (int i = 0; i < {np_}; i++) {{
       if (IP[i]) {{
         L[i] = len * ES[i];
@@ -152,21 +158,25 @@ int main(void) {{
     pl_ub = 0;
     long long ra, rb;
     {{ void **b = ba; ra = pl_call_a({cargs}); }}
+    if (pl_ub) {{ DONE = 1; dprintf(RF, "SAME %ld\\n", k); return 0; }}  /* UB in the original: no claim */
+    {{ size_t u = 0; ARGS[0] = 0;
+      for (int i = 0; i < {np_}; i++) {{
+        if (IP[i]) {{ char x[4000]; show(x, sizeof x, in[i], ES[i], SG[i], L[i]); u += snprintf(ARGS + u, sizeof ARGS - u, " %s", x); }}
+        else u += snprintf(ARGS + u, sizeof ARGS - u, " %lld", v[i]);
+      }} }}
+    RA = ra; INNEW = 1;
     {{ void **b = bb; rb = pl_call_b({cargs}); }}
-    if (pl_ub) {{ DONE = 1; dprintf(RF, "SAME %ld\\n", k); return 0; }}
-    static char oa[8192], ob[8192], args[16384];
+    INNEW = 0;
+    int ubn = pl_ub;  /* UB in the rewrite only, on an input the original handles: a behaviour change */
+    static char oa[8192], ob[8192];
     int bad = -1;
     for (int i = 0; i < {np_}; i++) if (IP[i] && memcmp(ba[i], bb[i], L[i])) {{ bad = i; break; }}
-    if (ra != rb || bad >= 0) {{
-      if (bad >= 0) {{ char x[4000]; show(x, sizeof x, ba[bad], ES[bad], SG[bad], L[bad]); snprintf(oa, sizeof oa, "*p%d=%s", bad, x);
+    if (ra != rb || bad >= 0 || ubn) {{
+      if (ubn) {{ snprintf(oa, sizeof oa, "%lld", ra); snprintf(ob, sizeof ob, "undefined-behaviour"); }}
+      else if (bad >= 0) {{ char x[4000]; show(x, sizeof x, ba[bad], ES[bad], SG[bad], L[bad]); snprintf(oa, sizeof oa, "*p%d=%s", bad, x);
                       show(x, sizeof x, bb[bad], ES[bad], SG[bad], L[bad]); snprintf(ob, sizeof ob, "*p%d=%s", bad, x); }}
       else {{ snprintf(oa, sizeof oa, "%lld", ra); snprintf(ob, sizeof ob, "%lld", rb); }}
-      size_t u = 0;
-      for (int i = 0; i < {np_}; i++) {{
-        if (IP[i]) {{ char x[4000]; show(x, sizeof x, in[i], ES[i], SG[i], L[i]); u += snprintf(args + u, sizeof args - u, " %s", x); }}
-        else u += snprintf(args + u, sizeof args - u, " %lld", v[i]);
-      }}
-      DONE = 1; dprintf(RF, "DIFF %ld %s %s%s\\n", k, oa, ob, args); return 0;
+      DONE = 1; dprintf(RF, "DIFF %ld %s %s%s\\n", k, oa, ob, ARGS); return 0;
     }}
   }}
   DONE = 1; dprintf(RF, "SAME %d\\n", {n}); return 0; }}

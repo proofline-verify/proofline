@@ -1,5 +1,7 @@
 name: tests
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ubuntu-24.04
@@ -9,5 +11,5 @@ jobs:
         with: {python-version: "3.12"}
       - run: sudo apt-get update -q && sudo apt-get install -y -q clang-18 llvm-18 libclang-rt-18-dev cbmc
       - run: sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang && sudo ln -sf /usr/bin/llvm-cov-18 /usr/local/bin/llvm-cov && sudo ln -sf /usr/bin/llvm-profdata-18 /usr/local/bin/llvm-profdata
-      - run: pip install z3-solver pycparser pytest
+      - run: pip install z3-solver 'pycparser<3' pytest
       - run: python -m pytest -q tests

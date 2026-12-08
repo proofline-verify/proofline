@@ -5,17 +5,22 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "proofline"
 version = "0.1.0"
-description = "Solver-backed MC/DC test generation and behavioural-equivalence proofs for safety-critical C, checked by an independent clang oracle"
+description = "For every C function changed between two git revisions, prove the new version behaves the same or show an input where it differs, confirmed by running both"
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
-dependencies = ["z3-solver>=4.12", "pycparser>=2.21"]
+dependencies = ["z3-solver>=4.12", "pycparser>=2.21,<3"]
 classifiers = ["License :: OSI Approved :: Apache Software License", "Programming Language :: C", "Topic :: Software Development :: Testing"]
+
+[project.urls]
+Homepage = "https://github.com/proofline-verify/proofline"
+Issues = "https://github.com/proofline-verify/proofline/issues"
 
 [project.optional-dependencies]
 test = ["pytest"]
 
 [project.scripts]
+proofline = "mcdc.main:main"
 proofline-mcdc = "mcdc.cli:main"
 proofline-equiv = "mcdc.equiv:main"
 

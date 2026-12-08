@@ -1,0 +1,38 @@
+name: I ran it on my repo
+description: Tell us what happened, good or bad, including "everything was unsupported"
+labels: [field-report]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Every field is optional. Short answers are fine. Leave out anything you cannot share publicly, or email proofline@agentmail.to instead.
+  - type: input
+    id: what
+    attributes:
+      label: What kind of code
+      description: e.g. embedded firmware, a parser library, a numeric kernel; a public link if there is one
+  - type: dropdown
+    id: how
+    attributes:
+      label: How you ran it
+      options: [pipx / pip, Docker, GitHub Action, from a source checkout]
+  - type: input
+    id: time
+    attributes:
+      label: Minutes from reading the README to the first result
+  - type: textarea
+    id: summary
+    attributes:
+      label: Report summary line(s)
+      description: "The \"N changed function(s): ...\" line, or the whole report if you can share it"
+      render: text
+  - type: textarea
+    id: useful
+    attributes:
+      label: Was any result useful or wrong?
+      description: A difference you did not know about, a wrong verdict, a reason for unsupported you would most like fixed
+  - type: textarea
+    id: friction
+    attributes:
+      label: What got in the way
+      description: Install steps, missing tools, flags you had to guess, confusing output

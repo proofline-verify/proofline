@@ -204,24 +204,32 @@ def _output_calls(ast, func):
     return hit
 
 
+_LINKAGE = re.compile(rb"\b(static|inline|__inline__|__inline)\b")
+
+
 def _unstatic(text, ast, func):
     """Give the rewrite's `func` external linkage (drop `static` from its declarations): the harness lives in the
-    other translation unit and must be able to call it. Linkage does not change what the function computes."""
+    other translation unit and must be able to call it. `inline` goes too: a C99 `inline` definition without
+    `static` provides no external definition, so the call would not resolve. Neither changes what it computes."""
     b = text.encode()
-    cuts = []
+    spans = []
     for e in ast.get("inner", []):
-        if e.get("kind") == "FunctionDecl" and e.get("name") == func and e.get("storageClass") == "static":
+        if e.get("kind") == "FunctionDecl" and e.get("name") == func and (e.get("storageClass") == "static" or e.get("inline")):
             off = e.get("range", {}).get("begin", {}).get("offset")
-            if off is not None and b[off:off + 6] == b"static":
-                cuts.append(off)
-    for off in sorted(cuts, reverse=True):
-        b = b[:off] + b"      " + b[off + 6:]
+            if off is None:
+                continue
+            m = re.compile(rb"\b" + re.escape(func.encode()) + rb"\s*\(").search(b, off)
+            if m:
+                spans.append((off, m.start()))
+    for lo, hi in sorted(spans, reverse=True):
+        b = b[:lo] + _LINKAGE.sub(lambda m: b" " * len(m.group(0)), b[lo:hi]) + b[hi:]
     return b.decode()
 
 
 def _unstatic_text(text, func):
-    """_unstatic for a view without an AST (the gcc-preprocessed one): drop `static` from declarations of func."""
-    return re.sub(r"\bstatic\b(?=[^;{}()=]*\b" + re.escape(func) + r"\s*\()", "      ", text)
+    """_unstatic for a view without an AST (the gcc-preprocessed one): drop `static`/`inline` from declarations of func."""
+    return re.sub(r"\b(static|inline|__inline__|__inline)\b(?=[^;{}()=]*\b" + re.escape(func) + r"\s*\()",
+                  lambda m: " " * len(m.group(0)), text)
 
 
 def _scalar(t, recs):
@@ -470,6 +478,9 @@ static int pl_compare(void) {{
   {' '.join(pre)}
   {call_o}
   pl_phase = 1;
+#ifdef PL_SEMCHECK
+  __CPROVER_assert(0, "pl_semreach");
+#endif
 #if defined(PL_NATIVE)
   printf("pl_phase1\\n"); fflush(0);
 #elif defined(PL_RANDOM)
@@ -488,6 +499,9 @@ static int pl_compare(void) {{
 #else
 int main(void) {{
   int pl_diff = pl_compare();
+#ifdef PL_SEMCHECK
+  __CPROVER_assert(pl_diff == 0, "pl_semdiff");
+#endif
 #ifdef PL_NATIVE
   printf("%d\\n", pl_diff);
 #else
@@ -589,6 +603,7 @@ def check(old_path, new_path, func, flags=(), extra=(), unwind=8, timeout=120, e
 
 
 CHECKS = ["--pointer-check", "--bounds-check", "--div-by-zero-check"]
+
 
 
 def _link(fo, fn, extra, td):
@@ -770,14 +785,30 @@ def _check(old_path, new_path, func, flags, extra, unwind, timeout, escalate=Tru
         # bounded covers only executions within the bounds: look for a difference beyond them by running both natively
         from .differential import differential
         d = differential(old_path, new_path, func, flags, extra)
+        sem = None
+        if d and d[0] == "diff":
+            from .differential import DIFF_ELEMS
+            data = _encode(po, d[2], DIFF_ELEMS) if (d[1] == 0 or not (go or so or sn)) and not _ADAPT else None
+            if data is None:
+                sem = None
+            else:
+                with tempfile.TemporaryDirectory(prefix="pl_sem_") as std:
+                    sem = _sem(old_cb, new_cb, old_text, defs_n, go, func, ro, po, recs, data, std, extra, DIFF_ELEMS)
+            if sem is None or sem.status != "valid":
+                why = (sem.detail if sem else "the input could not be re-executed under CBMC's model (a call sequence, "
+                       "or parameter types the semantic check does not encode)")
+                res.assumptions = res.assumptions + [f"beyond the bounds: native differential testing found a difference "
+                                                     f"({d[3]} vs {d[4]}) whose validity under C semantics was not established: {why[:200]}"]
+                d = ("unvalidated",)
         if d and d[0] == "diff":
             _, k, args, a, b = d
+            res.assumptions = res.assumptions + ["semantic check: " + sem.detail]
             when = "on the first call" if k == 0 else f"on call {k + 1} of a sequence run in lockstep"
             return CbmcResult(func, "different", note=f"equivalent within the bounds ({'; '.join(res.assumptions)[:160]}); "
                               f"native differential testing found a difference beyond them, {when}: old={a}, new={b}",
                               counterexample=", ".join(f"{n}={v}" for n, v in args.items()) or "(no inputs)",
                               assumptions=res.assumptions)
-        if d:
+        if d and d[0] == "same":
             res.assumptions = res.assumptions + [f"beyond the bounds: no difference in {d[1]} native lockstep calls on "
                                                  "boundary and pseudo-random inputs (evidence, not proof)"]
     free = [g for g, t in go if not _has_ptr(t, recs) and _entry_free(t)]
@@ -903,7 +934,17 @@ def _attempt(func, old_text, new_text, old_cb, new_cb, defs_n, ro, po, go, stati
             return CbmcResult(func, "inconclusive", note="counterexample could not be replayed natively",
                               assumptions=assume), False
         diff = _native_run(old_text, new_text, defs_n, go, func, ro, po, recs, data, td, extra, flags, elems=elems)
-        R = lambda v, note: (CbmcResult(func, v, note=note, counterexample=cex, assumptions=assume), False)
+        def R(v, note):
+            if v == "different":
+                sem = _sem(old_cb, new_cb, old_text, defs_n, go, func, ro, po, recs, data, td, extra, elems,
+                           native_diff=diff if isinstance(diff, int) else None)
+                if sem.status == "invalid":
+                    v, note = "inconclusive", f"native difference ({note}), but {sem.detail}"
+                elif sem.status != "valid":
+                    v, note = "inconclusive", f"native difference ({note}), but its validity under C semantics was not established: {sem.detail}"
+                else:
+                    assume.append("semantic check: " + sem.detail + "; " + __import__("mcdc.semcheck", fromlist=["x"]).UNCHECKED)
+            return CbmcResult(func, v, note=note, counterexample=cex, assumptions=assume), False
         if diff is None:
             return R("inconclusive", "native replay did not build")
         if diff == "timeout":
@@ -914,6 +955,11 @@ def _attempt(func, old_text, new_text, old_cb, new_cb, defs_n, ro, po, go, stati
             who = "the rewrite" if diff == "crash-new" else "the original"
             return R("inconclusive", f"counterexample input crashes {who} natively (undefined behaviour, e.g. NULL or "
                      "out-of-bounds access, or a CBMC/native semantics gap)")
+        if isinstance(diff, int) and diff & 23 and _old_ub(old_text, new_text, defs_n, go, func, ro, po, recs, data, td,
+                                                              extra, elems):
+            # CBMC wraps signed overflow; in C it is undefined, so nothing can be "preserved" on this input
+            return R("inconclusive", "the versions differ only on an input where the original has undefined behaviour "
+                     "(signed integer overflow or out-of-range shift, detected natively with UBSan)")
         if diff & 16:
             return R("different", "the rewrite terminates the program (exit/abort) where the original returns")
         if diff & 7:
@@ -978,6 +1024,106 @@ def _native_run(old_text, new_text, defs_n, globs, func, ret, params, recs, data
     if out.returncode >= 0:  # normal process exit after the original returned: the rewrite called exit()
         return 16
     return "crash-new"
+
+
+def _sem(old_cb, new_cb, old_text, defs_n, globs, func, ret, params, recs, data, td, extra, elems, native_diff=None, timeout=None):
+    """Re-execute the concrete counterexample under CBMC's model of C with every undefined-behaviour check (see
+    semcheck.py). Returns a SemResult."""
+    from . import semcheck
+    from pycparser import c_ast
+    harness, _, _ = _harness(func, ret, params, globs, recs, native_bytes=data, elems=elems)
+    fo, fn = os.path.join(td, "sem_old.c"), os.path.join(td, "sem_new.c")
+    open(fo, "w").write("#define main pl_old_main\n" + old_cb + "\n" + harness)
+    open(fn, "w").write(_new_tu(new_cb, defs_n, globs, recs))
+    try:
+        user = {e.decl.name for e in _ast(old_text).ext if isinstance(e, c_ast.FuncDef)}
+    except Exception:  # noqa: BLE001
+        user = {func}
+    # libmin_* stands in for the C library (as in the benchmark): treated like libc, not as the original's own code
+    user = {("pl_old_main" if u == "main" else u) for u in user if not u.startswith("libmin_")}
+    return semcheck.run(fo, fn, list(extra), user, td, native_diff=native_diff, timeout=timeout or semcheck.TIMEOUT)
+
+
+def _encode(params, args, elems):
+    """Inverse of _decode for integer / pointer-to-integer parameters: harness input bytes from argument values
+    (ints, or lists of ints for buffers, which are never NULL here). None if a parameter type is not handled."""
+    out = bytearray()
+    for name, t in params:
+        b = re.sub(r"^(const|volatile)\s+", "", t)
+        n = SIZES.get(b)
+        pm = re.match(r"^(?:const\s+|volatile\s+)*(.*?)\s*\*\s*(const\s*)?$", t)
+        v = args.get(name)
+        if n is None and pm and SIZES.get(pm.group(1).strip()):
+            m = SIZES[pm.group(1).strip()]
+            null = v is None or (isinstance(v, str) and v.strip() == "NULL")
+            vals = [] if null else [int(x) for x in re.findall(r"-?\d+", v)] if isinstance(v, str) else list(v)
+            vals = (vals + [0] * elems)[:elems]
+            for x in vals:
+                out += (x & ((1 << (8 * m)) - 1)).to_bytes(m, "little")
+            out.append(0 if null else 1)
+        elif n is not None and v is not None:
+            out += (int(v) & ((1 << (8 * n)) - 1)).to_bytes(n, "little")
+        else:
+            return None
+    return list(out)
+
+
+def validate(old_path, new_path, func, args, flags=(), extra=(), elems=None, call_index=0, raw=None, timeout=None):
+    """Semantic validity (semcheck.py) of a difference found by another backend, given its argument values (ints, or
+    int lists for buffers). Returns a SemResult; status 'unknown' when the signature or input cannot be encoded."""
+    from . import semcheck
+    from .differential import DIFF_ELEMS
+    elems = elems or DIFF_ELEMS
+    try:
+        _typedefs().clear()
+        old_text, new_text = _flatten(old_path, list(flags)), _flatten(new_path, list(flags))
+        ao, an = _ast(old_text), _ast(new_text)
+        ro, po, go, so, vo = _summary(ao, func)
+        rn, pn, gn, sn, vn = _summary(an, func)
+        po = [(n, _norestrict(t)) for n, t in po]
+        pn = [(n, _norestrict(t)) for n, t in pn]
+        _ADAPT.clear()
+        _ENTRY["nondet"] = False
+        if vo or vn or sorted(go) != sorted(gn) or _adapt_signature(func, ro, po, rn, pn):
+            return semcheck.SemResult("unknown", "semantic check: signature not encodable")
+        if call_index and (go or so or sn):
+            return semcheck.SemResult("unknown", f"the difference appears on call {call_index + 1} of a sequence of a "
+                                      "stateful function; sequences are not re-executed by the semantic check")
+        recs = _records(ao)
+        new_text = _unstatic(new_text, an, func)
+        try:
+            old_cb, new_cb = _flatten(old_path, list(flags), PP), _unstatic_text(_flatten(new_path, list(flags), PP), func)
+        except Unsupported:
+            old_cb, new_cb = old_text, new_text
+        defs_n, _ = _defined_symbols(new_text, list(flags))
+        data = list(raw) if raw is not None else _encode(po, {k: v for k, v in args.items()}, elems)
+        if data is None:
+            return semcheck.SemResult("unknown", "semantic check: input not encodable")
+        with tempfile.TemporaryDirectory(prefix="pl_sem_") as td:
+            return _sem(old_cb, new_cb, old_text, defs_n, go, func, ro, po, recs, data, td, list(extra), elems,
+                        timeout=timeout)
+    except Unsupported as e:
+        return semcheck.SemResult("unknown", f"semantic check: {str(e)[:120]}")
+
+
+def _old_ub(old_text, new_text, defs_n, globs, func, ret, params, recs, data, td, extra, elems=PTR_ELEMS):
+    """True if, natively on the counterexample input, the ORIGINAL's own code (not the harness, not libmin/library
+    code, not the rewrite) overflows a signed integer or shifts out of range before it returns. UBSan in trap mode:
+    the process stops with SIGILL at the first such operation, before the harness prints its phase marker."""
+    ign = os.path.join(td, "ubsan_ignore.txt")
+    # harness and library helpers are pl_* / libmin_*; the rewrite is renamed pl_n_* (also ignored)
+    open(ign, "w").write("fun:pl_*\nfun:libmin_*\nfun:main\n")
+    exe = _native_build(old_text, new_text, defs_n, globs, func, ret, params, recs, td, extra, "ubcheck", data,
+                        cflags=("-DPL_NATIVE", "-fsanitize=signed-integer-overflow,shift",
+                                "-fsanitize-trap=signed-integer-overflow,shift",
+                                f"-fsanitize-ignorelist={ign}"), elems=elems)
+    if exe is None:
+        return False
+    try:
+        out = sandbox.run([exe], capture_output=True, text=True, timeout=10)
+    except subprocess.SubprocessError:
+        return False
+    return out.returncode == -4 and "pl_phase1" not in out.stdout  # SIGILL from a trap, inside the original
 
 
 def random_compare(old_path, new_path, func, flags=(), extra=(), n=10000, seed=0, timeout=900):

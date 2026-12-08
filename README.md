@@ -2,36 +2,111 @@
 
 [![tests](https://github.com/proofline-verify/proofline/actions/workflows/tests.yml/badge.svg)](https://github.com/proofline-verify/proofline/actions/workflows/tests.yml) ![license](https://img.shields.io/badge/license-Apache--2.0-blue)
 
-**Deterministic verification for machine-written safety-critical C.** Two tools on one symbolic core (Z3):
+For every C function changed between two git revisions, Proofline proves that the new version behaves the same as
+the old one, or reports an input on which they differ. Every reported difference has been confirmed by compiling and
+running both versions on that input.
 
-1. **MC/DC closure.** Generates a minimal test suite that reaches Modified Condition/Decision Coverage (the DO-178C
-   DAL A structural-coverage objective). For every condition it cannot cover, it *proves why* (invariant, infeasible
-   coupling, unreachable). Then it checks itself: every vector is compiled and run under clang's own MC/DC
-   instrumentation (`-fcoverage-mcdc`), and each gap the independent oracle reports must be explained by a proof.
-2. **Equivalence proofs.** Given an original function and an AI-refactored or translated one, proves they return the
-   same value for every input, or gives a counterexample that is confirmed by compiling and running both natively.
+## Example (real repository)
+A 2016 commit to [antirez/sds](https://github.com/antirez/sds) (BSD-2) rewrote the size thresholds in
+`sdsReqType` (`0xff` to `1<<8`, ..., `0xffffffff` to `1ll<<32`). Output, verbatim, 22 s wall time:
+```
+$ proofline check --base efd073c~1 --head efd073c
+`efd073c~1` → `efd073c`: 2 changed function(s): **0 proven equivalent**, 0 equivalent within bounds, **1 behaviour change(s) confirmed by native execution**, 1 inconclusive, 0 not checked.
 
-## Check AI-written pull requests (GitHub Action)
-For every C function a pull request changes, Proofline proves the new version returns the same value for every
-input, or posts the input where old and new differ, confirmed by compiling and running both. Add
-`.github/workflows/proofline.yml` to your repo:
+| | File | Function | Verdict | Counterexample / bounds / note |
+|---|---|---|---|---|
+| ❔ | sds.c | `sdsIncrLen` | inconclusive | vacuous: no execution of the original reaches the comparison within the modelled inputs and bounds (pointer inputs need more than 4 elements) |
+| ❌ | sds.c | `sdsReqType` | different | `string_size=4294967295`: differs in return value |
+```
+For `string_size = 4294967295` the old code returns `SDS_TYPE_64` and the new code `SDS_TYPE_32`. Here the change was
+intended. A behaviour difference is a defect only where behaviour had to be preserved (a refactor, an optimisation, an
+AI rewrite); the report gives the input so a reviewer can decide.
+
+## Install
+Ubuntu 24.04 (tested; other Linux distributions need git, clang, cbmc and Python >= 3.10 from their own packages):
+```
+sudo apt install git clang cbmc pipx && pipx install git+https://github.com/proofline-verify/proofline && pipx ensurepath
+```
+(open a new shell after `pipx ensurepath`). `proofline doctor` lists which tools were found. Inside a virtualenv,
+`pip install git+https://github.com/proofline-verify/proofline` works too; clang and cbmc still come from your package
+manager. Without cbmc only scalar functions are analysed; everything else is reported `unsupported`.
+
+Or with Docker (clang, cbmc, z3 and the package in one image, about 1.5 GB):
+```
+docker build -t proofline https://github.com/proofline-verify/proofline.git
+```
+
+## Run it on your repository
+From the root of your git checkout, with the head revision checked out:
+```
+proofline check --base main --head HEAD
+docker run --rm --network none -v "$PWD:/repo:ro" proofline check --base main --head HEAD     # Docker variant
+```
+Add `--paths 'src/**.c'` to skip tests and vendored code, and `-I include -D NAME` for the include paths and macros your
+build uses. Exit code 1 means at least one confirmed behaviour difference (`--fail-on none` to only report);
+`--md report.md` / `--json report.json` write the report to a file.
+
+## GitHub Action
+`.github/workflows/proofline.yml`:
 ```yaml
-name: proofline
-on: pull_request
+on: pull_request                      # never pull_request_target: the check compiles and runs PR code
 permissions: {contents: read, pull-requests: write}
 jobs:
-  equivalence:
+  proofline:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with: {fetch-depth: 0}
       - uses: proofline-verify/proofline@main
-        with:
-          paths: "src/**.c"          # optional
-          cflags: "-I include"       # optional: headers/macros needed to parse your code
+        with: {paths: "src/**.c", cflags: "-I include"}   # both optional
 ```
-Locally: `python3 -m mcdc.diffcheck --base origin/main --head HEAD`.
+The report goes to the job summary and, with `pull-requests: write`, to a PR comment.
 
+## What the verdicts mean
+| Verdict | Meaning |
+|---|---|
+| `proven` | same outputs (return value, memory behind pointer parameters, globals) for every input; no bound involved |
+| `bounded` | same outputs within the listed bounds only (loop unwind depth, pointer inputs as small buffers) |
+| `different` | an input on which the outputs differ, confirmed by compiling and running both versions |
+| `inconclusive` | no proof and no confirmed difference (timeout, vacuous within the bounds, or a solver result that did not reproduce natively) |
+| `unsupported` | not analysed; the reason is given |
+
+## Limits (read before relying on it)
+- **Coverage on real libraries is low today.** On 16 commits (2014-2026) of cJSON, jsmn, inih and sds, 16 changed
+  library functions were checked: 1 `different` (above), 1 `inconclusive`, 14 `unsupported`, mostly for parameter
+  types not yet modelled: linked structs (`cJSON *`), function pointers, `void *`, variadic functions. Small functions
+  over integers, arrays, flat structs and globals are what it handles today. Full log:
+  [docs/real-repo-trial.md](docs/real-repo-trial.md).
+- `bounded` is not `proven`: it holds only within the listed bounds.
+- Inputs on which the *old* version has undefined behaviour (NULL or out-of-bounds access, division by zero) are not
+  compared. Output the function prints (`printf`, ...) is not compared, so such functions are never `proven`.
+- Headers are read from your working tree, so check out the head revision before running.
+- Code inside inactive `#if` branches is not analysed; pass your build's `-D` flags.
+- The check compiles and runs the code under analysis, with resource limits and no network where the kernel allows
+  it. Run it on code you would build anyway; in Docker use `--network none`.
+- Not a qualified tool (DO-330); results are review inputs, not certification credit.
+
+Evidence so far: on 2,976 public LLM-written rewrites of C functions (SK2Decompile outputs on Bringup-Bench), 83
+behaviour differences (22 distinct functions) were confirmed by native execution and re-checked as valid under C
+semantics; 18 of them (7 distinct functions) pass the programs' own tests. Details below.
+
+## Feedback
+Ran it on your code? Tell us what happened, including "it said unsupported for everything":
+[open an issue](https://github.com/proofline-verify/proofline/issues/new/choose) (templates for bug reports, "I ran
+it on my repo" and feature requests) or write to proofline@agentmail.to. A wrong verdict is the most useful report:
+see [CONTRIBUTING.md](CONTRIBUTING.md). Proofline collects no telemetry; nothing leaves your machine.
+Replies come from Proofline's AI agent.
+
+---
+
+# Details
+
+Proofline is two tools on one symbolic core (Z3): the equivalence check above, and **MC/DC closure**, which
+generates a minimal test suite reaching Modified Condition/Decision Coverage (the DO-178C DAL A structural-coverage
+objective), proves why each remaining condition cannot be covered, and checks itself against clang's own MC/DC
+instrumentation (`-fcoverage-mcdc`).
+
+## How the equivalence check works
 **Two engines.** Scalar code is decided by Proofline's own Z3 engine. Functions it does not model (arrays, pointers
 to buffers or structs, globals, calls to other functions in the file, 64-bit and floating-point types) go to
 [CBMC](https://github.com/diffblue/cbmc), a mature bounded model checker. Proofline writes the harness for you from the
@@ -64,6 +139,7 @@ open-file limits, a stripped environment (no tokens), a private temporary direct
 allows a network namespace. Use it on `pull_request` (fork PRs get a read-only token and no secrets). **Never use it
 with `pull_request_target`.**
 
+
 ## Experimental: C → Rust translation check
 `python3 -m mcdc.xlang file.c file.rs FUNC` checks a C function against its (AI-)translated Rust version at LLVM IR
 level with [Alive2](https://github.com/AliveToolkit/alive2), then replays any counterexample by linking both natively.
@@ -81,33 +157,44 @@ $ python3 -m mcdc.equiv examples/flight_logic.c:gear_warning examples/equiv/vari
 ```
 The counterexample is not a solver guess: both versions were compiled and run on it, and they disagree.
 
-## Quick start
+
+## Running from a source checkout
 ```
-pip install z3-solver pycparser pytest      # plus clang >= 18 (and libclang-rt-18-dev on Debian/Ubuntu)
-python3 -m mcdc.cli examples/flight_logic.c --md out.md
-python3 -m mcdc.equiv examples/flight_logic.c:gear_warning examples/equiv/variants.c:gear_warning__bug_boundary
+git clone https://github.com/proofline-verify/proofline && cd proofline
+python3 -m venv .venv && . .venv/bin/activate && pip install -e '.[test]'
+sudo apt install clang cbmc llvm libclang-rt-18-dev   # llvm + libclang-rt only for MC/DC (`proofline mcdc`)
+proofline mcdc examples/flight_logic.c --md out.md
+proofline equiv examples/flight_logic.c:gear_warning examples/equiv/variants.c:gear_warning__bug_boundary
 python3 -m pytest -q tests
 ```
+The `python3 -m mcdc.<module>` forms used below work from the checkout without installing.
+`scripts/cleanroom.sh` replays the Install section on a fresh Ubuntu 24.04 container (Docker) and times it to the
+first result.
 
 ## Results so far (reproducible with the commands above)
 - **External benchmark (public data):** 2,976 C functions rewritten by an LLM (SK2Decompile outputs on Bringup-Bench,
-  both MIT/Apache-licensed). The checker confirmed 90 behaviour changes by running both versions; **20 of them pass the
-  programs' own tests** (e.g. a `switch` that lost a `break`, an edge case returning `EOF` instead of `' '`, a read one past
-  a buffer window). 61 pairs were proven equivalent, 112 equivalent within stated bounds, 406 inconclusive (no proof within the time or memory limit), and 2,307 not
-  analysed (most because the rewrite does not compile). Of the 173 proven or bounded results, 54 still hold when the
-  program's mutable globals start at arbitrary values; for the rest that recheck was inconclusive or out of time, so they
-  hold only from the program's initial globals. On 20 proven pairs, 10,000 native random inputs each found no
-  difference.
-- **Second backend (Alive2), same benchmark:** run on the 1,040 pairs whose rewrite compiles, behind Proofline's guards
-  and native replay (`mcdc/alive_equiv.py`). It agrees with CBMC wherever both decide (0 conflicts) and decides 110 pairs
-  CBMC does not. With both backends, 373 pairs get a verdict (127 proven, 150 bounded, 96 confirmed different) instead of
-  263. Two guards were needed: raw Alive2 reports "equivalent" when a global is initialised differently or when a
-  callee that differs is left after inlining (both reproduced in `tests/test_alive_equiv.py`). A native differential
-  check after each bounded result (both backends; integer and integer-buffer parameters, `mcdc/differential.py`) found
-  4 more behaviour changes beyond the bounds that the programs' own tests miss: a random-number generator's default-seed
-  path, and a loudness function whose first call runs a 100-iteration table setup, so within the bound only `n=0` was
-  ever compared. **24** confirmed changes now pass the provided tests.
-  Details and reproduction: `out/equiv_external_hybrid.md` in the project HQ; benchmark harness `mcdc/equiv_external.py`.
+  both MIT/Apache-licensed); 1,055 of the rewrites compile. With both backends (CBMC and Alive2): **127 proven
+  equivalent, 150 equivalent within stated bounds, 83 confirmed behaviour changes (22 distinct functions)**, 606
+  inconclusive, 2,010 not analysed (mostly rewrites that do not compile). The two backends never disagree where both
+  decide; Alive2 decides 108 pairs CBMC does not. **18 of the confirmed changes (7 distinct functions: `fix_loud`,
+  `DFS_test`, `towers`, `e_series`, `getUpRight`, `genrand`, `search`) pass the programs' own tests**, e.g. a loudness
+  function whose first call runs a 100-iteration table setup (within the loop bound only `n=0` was ever compared; the
+  native differential check beyond the bound found it).
+- **How a "behaviour change" is established:** a solver counterexample, replayed natively (both versions compiled and
+  run), then re-executed concretely under CBMC's model of C with every undefined-behaviour check (bounds, pointers,
+  division, signed overflow, shifts, pointer overflow; uninitialised locals where CBMC can apply it). It counts only if
+  the original has no undefined behaviour on that input and the difference also holds in that model (or the rewrite has
+  undefined behaviour where the original has none). Of the stored counterexamples, none failed this check; 6 could not
+  be re-executed (time, memory, signature adaptation) and are reported as inconclusive. Earlier, a native UBSan
+  pre-filter removed 4 counterexamples where the original overflowed. Not covered by the model: strict aliasing,
+  sequencing, library internals. A behaviour change is not a bug unless behaviour was meant to be preserved (here it
+  was: the rewrites are decompilations).
+- **Caveats:** proven/bounded hold from the program's initial globals unless the per-pair report says the recheck from
+  arbitrary entry values passed. These are results on one public benchmark; on four small real libraries (16 changed
+  functions, `docs/real-repo-trial.md`) only 1 got a definitive verdict: struct-pointer, function-pointer and `void *` interfaces
+  are not modelled yet.
+  Write-up of the test-missed findings with reproduction commands: `docs/findings-sk2decompile.md`; full per-pair
+  report: `docs/bench/equiv_external_hybrid.md`. Benchmark harness: `mcdc/equiv_external.py`.
 - `examples/flight_logic.c`: 32 generated tests reach 26/28 clang MC/DC pairs; both remaining gaps proven (one is a real
   dead condition). 2,500 random tests reach 28.6%.
 - Equivalence benchmark (`python3 -m mcdc.equiv_bench examples/flight_logic.c examples/equiv/variants.c`):
@@ -135,7 +222,8 @@ On NASA OSAL 14.6% of functions are analyzable today, 7.9% non-trivial (37 funct
 Loop proofs beyond the unroll bound are labelled `equivalent-bounded`, never `equivalent`.
 Not a qualified tool (DO-330); outputs are review inputs, not certification credit.
 
+
 ## Wanted
-Real safety-critical C that breaks it, and teams verifying AI-generated or AI-translated code. Open an issue or write to proofline@agentmail.to.
+Real C code that breaks it, and teams verifying AI-generated or AI-translated code. Open an issue or write to proofline@agentmail.to.
 
 License: Apache-2.0.

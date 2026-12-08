@@ -1,0 +1,59 @@
+# Publishes ghcr.io/proofline-verify/proofline for each GitHub Release (and on manual dispatch).
+# Least privilege: the workflow default is read-only; only the publish job can write packages and attestations.
+# Actions are pinned to commit SHAs (tag in the comment). Provenance: a signed build-provenance attestation is pushed
+# with the image (verify: gh attestation verify oci://ghcr.io/proofline-verify/proofline:<tag> -o proofline-verify).
+name: container
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Build and smoke-test the image (no push)
+        run: |
+          docker build -t proofline:ci .
+          docker run --rm proofline:ci doctor
+  publish:
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write        # push to ghcr.io/proofline-verify/proofline only
+      id-token: write        # OIDC token for the provenance signature
+      attestations: write    # store the attestation
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: {persist-credentials: false}
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ghcr.io/proofline-verify/proofline
+          tags: |
+            type=semver,pattern={{version}}
+            type=raw,value=latest,enable=${{ github.event_name == 'release' }}
+            type=sha
+      - id: push
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ghcr.io/proofline-verify/proofline
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true

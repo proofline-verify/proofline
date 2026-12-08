@@ -93,6 +93,15 @@ def run(repo, base, head, paths=None, includes=(), defines=(), unroll=8, cbmc_ti
             po, pn = os.path.join(td, "old_" + f.replace("/", "_")), os.path.join(td, "new_" + f.replace("/", "_"))
             open(po, "w").write(fo)
             open(pn, "w").write(fn)
+            # CBMC gets the unpreprocessed sources plus the include flags, so it can preprocess them its own way (gcc
+            # when present): glibc headers flattened by clang declare `typedef float _Float32;`, which CBMC rejects.
+            cb_paths, cb_flags = (po, pn), []
+            if pre:
+                cb_paths = (os.path.join(td, "rawold_" + f.replace("/", "_")), os.path.join(td, "rawnew_" + f.replace("/", "_")))
+                open(cb_paths[0], "w").write(old)
+                open(cb_paths[1], "w").write(new)
+                cb_flags = [f"-I{os.path.dirname(os.path.join(repo, f))}"] + [f"-I{os.path.join(repo, i)}" for i in includes] \
+                    + [f"-D{x}" for x in defines]
             for name in sorted(set(ao) | set(an)):
                 if name not in ao or name not in an:
                     rows.append({"file": f, "function": name, "verdict": "skipped",
@@ -112,7 +121,7 @@ def run(repo, base, head, paths=None, includes=(), defines=(), unroll=8, cbmc_ti
                            "note": f"internal error: {str(e)[:120]}"}
                 if row["verdict"] in ("unsupported", "unknown") and shutil.which("cbmc"):
                     from .cbmc_equiv import check as cbmc_check  # hybrid: CBMC reasoning for C our engine does not model
-                    c = cbmc_check(po, pn, name, unwind=unroll, timeout=cbmc_timeout)
+                    c = cbmc_check(*cb_paths, name, flags=cb_flags, unwind=unroll, timeout=cbmc_timeout)
                     if c.verdict != "unsupported" or row["verdict"] == "unsupported":
                         row = {"file": f, "function": name, "engine": "cbmc", "verdict": c.verdict, "note": c.note,
                                "counterexample": c.counterexample, "assumptions": c.assumptions}
@@ -155,7 +164,8 @@ def to_md(rows, base, head):
            f"{cnt['bounded']} equivalent within bounds, **{len(diff)} behaviour change(s) confirmed by native execution**, "
            f"{cnt['inconclusive']} inconclusive, {cnt['unsupported'] + cnt['skipped']} not checked.", ""]
     if not rows:
-        out.append("No changed C function definitions.")
+        out.append("No changed C function definitions after preprocessing. Code inside inactive `#if` branches is not seen: "
+                   "pass the -D flags your build uses.")
     else:
         out += ["| | File | Function | Verdict | Counterexample / bounds / note |", "|---|---|---|---|---|"]
         for r in rows:

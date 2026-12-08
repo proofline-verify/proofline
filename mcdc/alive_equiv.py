@@ -204,6 +204,13 @@ def replay(old, new, func, args, flags=(), extra=()):
     return vals[0] != vals[1], vals[0], vals[1], f"old={vals[0]}, new={vals[1]}"
 
 
+def _validate(old, new, func, d, flags, extra):
+    """Semantic check of a native differential difference (first call only: a lockstep sequence is not replayed)."""
+    from .cbmc_equiv import validate
+    from .differential import DIFF_ELEMS
+    return validate(old, new, func, d[2], flags, extra, elems=DIFF_ELEMS, call_index=d[1])
+
+
 def check(old, new, func, flags=(), extra=(), unroll=8, timeout=120):
     import time
     t0 = time.time()
@@ -251,14 +258,20 @@ def _check(old, new, func, flags, extra, unroll, timeout):
             if loops:
                 from .differential import differential
                 d = differential(old, new, func, flags, extra)
+                sem = _validate(old, new, func, d, flags, extra) if d and d[0] == "diff" else None
+                if d and d[0] == "diff" and sem.status != "valid":
+                    assume.append(f"beyond the loop bound: native differential testing found a difference ({d[3]} vs "
+                                  f"{d[4]}) whose validity under C semantics was not established: {sem.detail[:200]}")
+                    d = ("unvalidated",)
                 if d and d[0] == "diff":
+                    assume.append("semantic check: " + sem.detail)
                     _, k, args, a, b = d
                     when = "on the first call" if k == 0 else f"on call {k + 1} of a sequence run in lockstep"
                     return AliveResult(func, "different", note=f"Alive2: equivalent within {unroll} loop iterations; "
                                        f"native differential testing found a difference beyond that bound, {when}: "
                                        f"old={a}, new={b}", counterexample=args, old_value=a, new_value=b,
                                        assumptions=assume)
-                if d:
+                if d and d[0] == "same":
                     assume.append(f"beyond the loop bound: no difference in {d[1]} native lockstep calls on boundary and "
                                   "pseudo-random inputs (evidence, not proof)")
                 return AliveResult(func, "bounded", assumptions=assume)
@@ -273,8 +286,16 @@ def _check(old, new, func, flags, extra, unroll, timeout):
             cex = {n or f"arg{i}": a for i, (n, a) in enumerate(zip(sig[2], args))}
             differs, a, b, det = replay(old, new, func, args, flags, extra)
             if differs:
+                from .cbmc_equiv import validate
+                sem = validate(old, new, func, cex, flags, extra)
+                if sem.status != "valid":
+                    return AliveResult(func, "inconclusive", note=f"Alive2: {why[7:]}; native difference ({det}), but "
+                                       + (sem.detail if sem.status == "invalid" else
+                                          "its validity under C semantics was not established: " + sem.detail),
+                                       counterexample=cex, assumptions=assume)
                 return AliveResult(func, "different", note=f"Alive2: {why[7:]}; confirmed natively: {det}",
-                                   counterexample=cex, old_value=a, new_value=b, assumptions=assume)
+                                   counterexample=cex, old_value=a, new_value=b,
+                                   assumptions=assume + ["semantic check: " + sem.detail])
             return AliveResult(func, "inconclusive", note=f"Alive2: {why[7:]}; not reproduced natively ({det})",
                                counterexample=cex, assumptions=assume)
         if "doesn't reach a return instruction" in out:
