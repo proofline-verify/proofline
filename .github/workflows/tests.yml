@@ -7,7 +7,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with: {python-version: "3.12"}
       - run: sudo apt-get update -q && sudo apt-get install -y -q clang-18 llvm-18 libclang-rt-18-dev cbmc
       - run: sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang && sudo ln -sf /usr/bin/llvm-cov-18 /usr/local/bin/llvm-cov && sudo ln -sf /usr/bin/llvm-profdata-18 /usr/local/bin/llvm-profdata
