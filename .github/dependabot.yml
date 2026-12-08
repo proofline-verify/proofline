@@ -3,6 +3,9 @@ updates:
   - package-ecosystem: pip
     directory: "/"
     schedule: {interval: weekly}
+    ignore:
+      - dependency-name: pycparser  # 3.x fails on glibc headers; pinned <3 until the front end is ported
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: docker
     directory: "/"
     schedule: {interval: weekly}
