@@ -87,6 +87,13 @@ def run(repo, base, head, paths=None, includes=(), defines=(), unroll=8, cbmc_ti
             if not pre:
                 fo, fn = old, new
             ao, an = _functions(fo), _functions(fn)
+            # change detection ignores source line numbers (__LINE__ in assert/log macros shifts whenever lines are
+            # added above a function, which would report unchanged functions as changed)
+            lo, ln = ((_flatten(old, f, repo, includes, list(defines) + ["__LINE__=0"]),
+                       _flatten(new, f, repo, includes, list(defines) + ["__LINE__=0"])) if pre else (None, None))
+            co, cn = (_functions(lo), _functions(ln)) if lo is not None and ln is not None else (None, None)
+            if co is None or cn is None:
+                co, cn = ao, an
             if ao is None or an is None:
                 rows.append({"file": f, "function": "*", "verdict": "unsupported", "note": "could not parse (add -I/-D flags?)"})
                 continue
@@ -107,7 +114,7 @@ def run(repo, base, head, paths=None, includes=(), defines=(), unroll=8, cbmc_ti
                     rows.append({"file": f, "function": name, "verdict": "skipped",
                                  "note": "function added" if name in an else "function removed"})
                     continue
-                if ao[name] == an[name]:
+                if ao[name] == an[name] or (name in co and name in cn and co[name] == cn[name]):
                     continue
                 try:
                     r = check(po, name, pn, name, unroll=unroll)
