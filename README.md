@@ -36,7 +36,10 @@ Locally: `python3 -m mcdc.diffcheck --base origin/main --head HEAD`.
 to buffers or structs, globals, calls to other functions in the file, 64-bit and floating-point types) go to
 [CBMC](https://github.com/diffblue/cbmc), a mature bounded model checker. Proofline writes the harness for you from the
 diff, compares the return value, the memory behind pointer parameters and the file's globals, and replays every
-counterexample natively before reporting it.
+counterexample natively before reporting it. If `alive-tv` ([Alive2](https://github.com/AliveToolkit/alive2)) is
+installed (`ALIVE_TV=/path/to/alive-tv`), it runs as a second opinion on each changed function: it fills in where the
+first backend has no verdict, and a difference either backend confirms natively always wins. Its equivalences are not
+used when a visible global is initialised differently in the two versions or a differing callee is left after inlining.
 
 **Every result is one of five verdicts, and is never stated stronger than what was shown:**
 
@@ -94,7 +97,15 @@ python3 -m pytest -q tests
   analysed (most because the rewrite does not compile). Of the 173 proven or bounded results, 54 still hold when the
   program's mutable globals start at arbitrary values; for the rest that recheck was inconclusive or out of time, so they
   hold only from the program's initial globals. On 20 proven pairs, 10,000 native random inputs each found no
-  difference. Details and reproduction: `out/equiv_external_hybrid.md` in the project HQ; benchmark harness `mcdc/equiv_external.py`.
+  difference.
+- **Second backend (Alive2), same benchmark:** run on the 1,040 pairs whose rewrite compiles, behind Proofline's guards
+  and native replay (`mcdc/alive_equiv.py`). It agrees with CBMC wherever both decide (0 conflicts) and decides 110 pairs
+  CBMC does not. With both backends, 373 pairs get a verdict (127 proven, 152 bounded, 94 confirmed different) instead of
+  263. Two guards were needed: raw Alive2 reports "equivalent" when a global is initialised differently or when a
+  callee that differs is left after inlining (both reproduced in `tests/test_alive_equiv.py`). A native differential
+  check after each bounded result found 2 more behaviour changes beyond the loop bound (a random-number generator's
+  default-seed path) that the programs' own tests miss, so **22** confirmed changes pass the provided tests.
+  Details and reproduction: `out/equiv_external_hybrid.md` in the project HQ; benchmark harness `mcdc/equiv_external.py`.
 - `examples/flight_logic.c`: 32 generated tests reach 26/28 clang MC/DC pairs; both remaining gaps proven (one is a real
   dead condition). 2,500 random tests reach 28.6%.
 - Equivalence benchmark (`python3 -m mcdc.equiv_bench examples/flight_logic.c examples/equiv/variants.c`):

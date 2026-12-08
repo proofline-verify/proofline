@@ -117,8 +117,31 @@ def run(repo, base, head, paths=None, includes=(), defines=(), unroll=8, cbmc_ti
                         row = {"file": f, "function": name, "engine": "cbmc", "verdict": c.verdict, "note": c.note,
                                "counterexample": c.counterexample, "assumptions": c.assumptions}
                 row["verdict"] = VERDICT.get(row["verdict"], row["verdict"])
+                row = _second_opinion(row, po, pn, name, unroll, cbmc_timeout)
                 rows.append(row)
     return rows
+
+
+def _second_opinion(row, po, pn, name, unroll, timeout):
+    """Alive2 as a second, independent reasoning backend (when installed). Native execution decides conflicts: a
+    natively confirmed difference from either backend wins; Alive2 fills in where the first backend has no verdict;
+    agreement or disagreement is recorded in row['alive2']."""
+    from . import alive_equiv
+    if not alive_equiv.available() or row["verdict"] in ("skipped",):
+        return row
+    a = alive_equiv.check(po, pn, name, unroll=unroll, timeout=min(timeout, 120))
+    row["alive2"] = {"verdict": a.verdict, "note": a.note}
+    first = row["verdict"]
+    if a.verdict == "different" and first != "different":
+        cex = ", ".join(f"{k}={v}" for k, v in (a.counterexample or {}).items())
+        note = a.note + (f" (the {row.get('engine', 'first')} backend said {first}: please report this pair)"
+                         if first in ("proven", "bounded") else "")
+        return {**row, "engine": "alive2", "verdict": "different", "counterexample": cex, "note": note,
+                "assumptions": a.assumptions}
+    if first in ("inconclusive", "unsupported") and a.verdict in ("proven", "bounded"):
+        return {**row, "engine": "alive2", "verdict": a.verdict, "note": f"{row.get('engine', 'first')} backend: {first}"
+                + (f" ({row['note']})" if row.get("note") else ""), "assumptions": a.assumptions}
+    return row
 
 
 ICON = {"proven": "✅", "bounded": "☑️", "different": "❌", "inconclusive": "❔", "unsupported": "➖", "skipped": "➖"}

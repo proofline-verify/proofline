@@ -453,7 +453,7 @@ def process(pair, bench_root, stub_dir, work_root, lib, do_tests, timeout, backe
         _, new_text = replaced_text(pair, bench_root)
     except LookupError as e:
         extract_err = str(e)
-    if backend in ("proofline", "both"):
+    if backend in ("proofline", "both", "all"):
         try:
             old_c, new_c, notes, _ = build_tus(pair, bench_root, stub_dir, work)
             res["note"] = "; ".join(notes)
@@ -466,7 +466,7 @@ def process(pair, bench_root, stub_dir, work_root, lib, do_tests, timeout, backe
         except LookupError as e:
             res["verdict"], res["stage"], res["reason"] = "unsupported", "extract", str(e).strip("'\"")
         res["pl_seconds"] = round(time.time() - t0, 2)
-    if backend in ("cbmc", "both"):
+    if backend in ("cbmc", "both", "all"):
         t1 = time.time()
         if extract_err:
             c = {"verdict": "unsupported", "note": extract_err, "assumptions": [], "counterexample": None, "stage": "extract"}
@@ -481,6 +481,24 @@ def process(pair, bench_root, stub_dir, work_root, lib, do_tests, timeout, backe
                      "counterexample": None, "stage": "setup"}
         c["seconds"] = round(time.time() - t1, 2)
         res["cbmc"] = {k: c.get(k) for k in ("verdict", "note", "assumptions", "counterexample", "seconds", "libmin", "stage")}
+    if backend in ("alive2", "all"):
+        t2 = time.time()
+        if extract_err:
+            a2 = {"verdict": "unsupported", "note": extract_err, "assumptions": [], "counterexample": None, "stage": "extract"}
+        else:
+            try:
+                from . import alive_equiv
+                old_f, new_f, flags, libs = full_files(pair, bench_root, work_root, work, new_text)
+                # the full-program files already include the libmin sources they need
+                r2 = alive_equiv.check(old_f, new_f, pair["func"], flags, timeout=timeout)
+                a2 = {"verdict": r2.verdict, "note": r2.note, "assumptions": r2.assumptions,
+                      "counterexample": r2.counterexample, "old_value": r2.old_value, "new_value": r2.new_value,
+                      "stage": "checker"}
+            except (subprocess.SubprocessError, OSError) as e:
+                a2 = {"verdict": "unsupported", "note": f"harness setup failed: {type(e).__name__}", "assumptions": [],
+                      "counterexample": None, "stage": "setup"}
+        a2["seconds"] = round(time.time() - t2, 2)
+        res["alive2"] = a2
     if do_tests:
         res["tests"] = run_test(bench_root, pair["path"], new_text, lib) if new_text is not None else None
     res["seconds"] = round(time.time() - t0, 2)
@@ -637,6 +655,9 @@ def pl_norm(r):
     return "unsupported"
 
 
+DECIDED = ("proven", "bounded", "different")
+
+
 def union_verdict(vs):
     vs = [v for v in vs if v]
     for v in ("different", "proven", "bounded", "inconclusive"):
@@ -651,6 +672,8 @@ def backend_verdicts(r):
         out["proofline"] = pl_norm(r)
     if r.get("cbmc"):
         out["cbmc"] = r["cbmc"]["verdict"]
+    if r.get("alive2"):
+        out["alive2"] = r["alive2"]["verdict"]
     out["union"] = union_verdict(list(out.values()))
     return out
 
@@ -662,7 +685,7 @@ def _pct(xs, q):
 
 def summarise_hybrid(rows, baseline):
     valid = lambda r: baseline.get(r["path"]) == "pass"
-    backends = [b for b in ("proofline", "cbmc") if any(b in backend_verdicts(r) for r in rows)] + ["union"]
+    backends = [b for b in ("proofline", "cbmc", "alive2") if any(b in backend_verdicts(r) for r in rows)] + ["union"]
     s = {"pairs": len(rows), "backends": {}}
     for b in backends:
         vs = {r["id"]: backend_verdicts(r).get(b) for r in rows}
@@ -673,11 +696,11 @@ def summarise_hybrid(rows, baseline):
                                                        if vs[r["id"]] == "unsupported").most_common(12)
             secs = [r["pl_seconds"] for r in rows if "pl_seconds" in r]
             secs_sup = [r["pl_seconds"] for r in rows if "pl_seconds" in r and r.get("stage") == "checker"]
-        elif b == "cbmc":
-            d["unsupported_top"] = collections.Counter(cbmc_bucket(r["cbmc"]["note"]) for r in rows
+        elif b in ("cbmc", "alive2"):
+            d["unsupported_top"] = collections.Counter(cbmc_bucket(r[b]["note"]) for r in rows
                                                        if vs[r["id"]] == "unsupported").most_common(12)
-            secs = [r["cbmc"]["seconds"] for r in rows if r.get("cbmc")]
-            secs_sup = [r["cbmc"]["seconds"] for r in rows if r.get("cbmc") and r["cbmc"]["verdict"] != "unsupported"]
+            secs = [r[b]["seconds"] for r in rows if r.get(b)]
+            secs_sup = [r[b]["seconds"] for r in rows if r.get(b) and r[b]["verdict"] != "unsupported"]
         else:
             secs, secs_sup = [], []
         d["seconds_all"] = {"median": _pct(secs, .5), "p95": _pct(secs, .95), "n": len(secs)}
@@ -689,9 +712,12 @@ def summarise_hybrid(rows, baseline):
         d["equivalent_tests"] = dict(collections.Counter((r["tests"] if valid(r) else "no-baseline") for r in eq))
         d["equivalent_tests_fail"] = [r["id"] for r in eq if valid(r) and r["tests"] == "fail"]
         s["backends"][b] = d
-    s["conflicts"] = [r["id"] for r in rows if {"proofline", "cbmc"} <= set(backend_verdicts(r))
-                      and {backend_verdicts(r)["proofline"], backend_verdicts(r)["cbmc"]} in
-                      ({"different", "proven"}, {"different", "bounded"})]
+    def conflict(r):
+        v = {k: x for k, x in backend_verdicts(r).items() if k != "union"}
+        return "different" in v.values() and bool({"proven", "bounded"} & set(v.values()))
+    s["conflicts"] = [r["id"] for r in rows if conflict(r)]
+    s["alive2_only_decided"] = [r["id"] for r in rows if r.get("alive2") and r["alive2"]["verdict"] in DECIDED
+                                and all(backend_verdicts(r).get(b) not in DECIDED for b in ("proofline", "cbmc"))]
     tested = [r for r in rows if valid(r) and r["tests"]]
     s["tests_all"] = dict(collections.Counter(r["tests"] for r in tested))
     s["baseline_programs"] = dict(collections.Counter(baseline.values()))
@@ -701,6 +727,9 @@ def summarise_hybrid(rows, baseline):
 def _cex(r, b):
     if b == "cbmc":
         return r["cbmc"].get("counterexample") or ""
+    if b == "alive2":
+        x = r["alive2"]
+        return f"{x.get('counterexample')} ({x.get('old_value')} -> {x.get('new_value')})"
     if r.get("counterexample") is not None:
         return f"{r['counterexample'] or '(no inputs)'} ({r['old_value']} -> {r['new_value']})"
     return ""
@@ -732,8 +761,11 @@ def to_md_hybrid(rows, s, meta):
           "- **unsupported**: the backend cannot model the pair (reason buckets below).",
           "- Proofline engine verdicts are mapped: equivalent -> proven, equivalent-bounded -> bounded, different + "
           "native_confirmed -> different, unknown / unconfirmed different -> inconclusive.",
-          "- **union**: different if either backend has a natively confirmed difference, else the strongest equivalence "
-          "verdict of either backend.", "",
+          "- **union**: different if any backend has a natively confirmed difference, else the strongest equivalence "
+          "verdict of any backend.",
+          "- **alive2** (where run): Alive2 `alive-tv --bidirectional` on the same full-program files, behind Proofline's "
+          "guards (equivalence not used when a differing callee is left after inlining or a visible global is defined "
+          "differently) and native replay of every counterexample (mcdc/alive_equiv.py). Semantics: LLVM (clang 18).", "",
           "## Numbers", "", "| Backend | proven | bounded | different (confirmed) | inconclusive | unsupported | "
           "s/pair median | s/pair p95 | s/pair median (supported) | s/pair p95 (supported) |", "|---|---|---|---|---|---|---|---|---|---|"]
     for b, d in s["backends"].items():
@@ -750,6 +782,9 @@ def to_md_hybrid(rows, s, meta):
               f"{json.dumps(d['equivalent_tests'])}"]
     L += ["", f"Backend conflicts (one backend proves/bounds equivalence, the other has a confirmed difference): "
           f"{len(s['conflicts'])} {s['conflicts'] if s['conflicts'] else ''}", ""]
+    if "alive2_only_decided" in s:
+        L += [f"Pairs only Alive2 decides (proven, bounded or confirmed different; no verdict from the other backends): "
+              f"{len(s['alive2_only_decided'])}", ""]
     for b, d in s["backends"].items():
         if b == "union":
             continue
@@ -762,9 +797,9 @@ def to_md_hybrid(rows, s, meta):
     for i in u["different_tests_pass"]:
         r = byid[i]
         bv = backend_verdicts(r)
-        bs = [b for b in ("proofline", "cbmc") if bv.get(b) == "different"]
+        bs = [b for b in ("proofline", "cbmc", "alive2") if bv.get(b) == "different"]
         L.append(f"| {i} | `{r['path']}:{r['func']}` | {r['level']} | {r['model']} | {', '.join(bs)} | "
-                 f"{'; '.join(_cex(r, b) for b in bs)} | {(r['cbmc']['note'] if 'cbmc' in bs else r['reason'])[:120]} |")
+                 f"{'; '.join(_cex(r, b) for b in bs)} | {(r[bs[0]]['note'] if bs[0] != 'proofline' else r['reason'])[:120]} |")
     L += ["", "## Proven/bounded equivalent but the provided test FAILS", "",
           "| Pair | Function | Backend verdicts | Assumptions (cbmc) |", "|---|---|---|---|"]
     for i in u["equivalent_tests_fail"] + [x for b, d in s["backends"].items() if b != "union"
@@ -853,7 +888,7 @@ def main(argv=None):
     ap.add_argument("--bench-root")
     ap.add_argument("--levels", nargs="+", default=["O0", "O1", "O2", "O3"])
     ap.add_argument("--models", nargs="+", default=["model2"])
-    ap.add_argument("--backend", choices=["proofline", "cbmc", "both"], default="proofline")
+    ap.add_argument("--backend", choices=["proofline", "cbmc", "both", "alive2", "all"], default="proofline")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     ap.add_argument("--offset", type=int, default=0)
     ap.add_argument("--limit", type=int)
