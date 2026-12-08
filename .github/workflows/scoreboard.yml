@@ -18,5 +18,5 @@ jobs:
       - run: pip install z3-solver 'pycparser<3'
       - run: bash corpus/run_osal.sh "$RUNNER_TEMP/corpus"
       - run: cat out/corpus_osal.md >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: {name: corpus_osal, path: out/corpus_osal.*}
