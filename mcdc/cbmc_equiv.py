@@ -575,12 +575,13 @@ def _new_tu(text, rename, globs, recs):
     return head + text + "\n" + tail
 
 
-def check(old_path, new_path, func, flags=(), extra=(), unwind=8, timeout=120, escalate=True, entry_check=True):
+def check(old_path, new_path, func, flags=(), extra=(), unwind=8, timeout=120, escalate=True, entry_check=True,
+          beyond_check=True):
     """escalate=False: use exactly `unwind` and the default pointer-buffer size (no retry with larger bounds)."""
     import time
     t0 = time.time()
     try:
-        r = _check(old_path, new_path, func, list(flags), list(extra), unwind, timeout, escalate, entry_check)
+        r = _check(old_path, new_path, func, list(flags), list(extra), unwind, timeout, escalate, entry_check, beyond_check)
     except Unsupported as e:
         r = CbmcResult(func, "unsupported", note=str(e))
     r.seconds = round(time.time() - t0, 2)
@@ -725,7 +726,7 @@ def _decode(params, data, elems=PTR_ELEMS):
 LADDER_UNWIND, LADDER_ELEMS = 33, 32
 
 
-def _check(old_path, new_path, func, flags, extra, unwind, timeout, escalate=True, entry_check=True):
+def _check(old_path, new_path, func, flags, extra, unwind, timeout, escalate=True, entry_check=True, beyond_check=True):
     import time
     t0 = time.time()
     _typedefs().clear()
@@ -765,6 +766,20 @@ def _check(old_path, new_path, func, flags, extra, unwind, timeout, escalate=Tru
         # retry with larger bounds when the first result is vacuous or bounded (by loops or by pointer buffer size)
         retry = vacuous or (r.verdict == "bounded" and any(a.startswith("loops unwound") or "points to a buffer" in a
                                                             for a in r.assumptions))
+    if res is not None and res.verdict == "bounded" and beyond_check:
+        # bounded covers only executions within the bounds: look for a difference beyond them by running both natively
+        from .differential import differential
+        d = differential(old_path, new_path, func, flags, extra)
+        if d and d[0] == "diff":
+            _, k, args, a, b = d
+            when = "on the first call" if k == 0 else f"on call {k + 1} of a sequence run in lockstep"
+            return CbmcResult(func, "different", note=f"equivalent within the bounds ({'; '.join(res.assumptions)[:160]}); "
+                              f"native differential testing found a difference beyond them, {when}: old={a}, new={b}",
+                              counterexample=", ".join(f"{n}={v}" for n, v in args.items()) or "(no inputs)",
+                              assumptions=res.assumptions)
+        if d:
+            res.assumptions = res.assumptions + [f"beyond the bounds: no difference in {d[1]} native lockstep calls on "
+                                                 "boundary and pseudo-random inputs (evidence, not proof)"]
     free = [g for g, t in go if not _has_ptr(t, recs) and _entry_free(t)]
     left = timeout - (time.time() - t0)
     if free and res is not None and res.verdict in ("proven", "bounded") and entry_check and left >= 20:

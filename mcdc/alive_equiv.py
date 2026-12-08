@@ -204,67 +204,6 @@ def replay(old, new, func, args, flags=(), extra=()):
     return vals[0] != vals[1], vals[0], vals[1], f"old={vals[0]}, new={vals[1]}"
 
 
-DIFF_N = 20000
-
-
-def differential(old, new, func, flags=(), extra=(), n=DIFF_N):
-    """Bounded results only hold within the loop bound. Run both versions natively, in lockstep, on boundary values then
-    pseudo-random integers. Returns ("diff", k, args, old, new) for the first call k whose results differ, ("same", runs)
-    or None when it cannot run (non-integer signature, build failure, crash, timeout). Stateful functions are called
-    in the same sequence in both versions, so a difference at k > 0 depends on the k earlier calls."""
-    sig = _signature(old, func, flags)
-    if sig is None or func == "main":
-        return None
-    ret, pt, _ = sig
-    if ret not in INT_TYPES or any(t not in INT_TYPES for t in pt) or len(pt) > 8:
-        return None
-    k = len(pt)
-    proto = ", ".join(f"{INT_TYPES[t]} p{i}" for i, t in enumerate(pt)) or "void"
-    call = ", ".join(f"p{i}" for i in range(k))
-    args = ", ".join(f"({INT_TYPES[t]})v[{i}]" for i, t in enumerate(pt))
-    fmt = " ".join(["%lld"] * k)
-    pv = "".join(f", v[{i}]" for i in range(k))
-    with tempfile.TemporaryDirectory(prefix="pl_adiff_") as td:
-        objs = []
-        for tag, path in (("a", old), ("b", new)):
-            w = os.path.join(td, tag + ".c")
-            open(w, "w").write(f'#define main pl_unused_main_{tag}\n#include "{os.path.abspath(path)}"\n'
-                               f"long long pl_call_{tag}({proto}) {{ return (long long){func}({call}); }}\n")
-            o = os.path.join(td, tag + ".o")
-            if _run([CLANG, "-O0", "-w", "-std=gnu11", *flags, "-c", w, "-o", o]).returncode:
-                return None
-            _run(["objcopy", "-G", f"pl_call_{tag}", o])
-            objs.append(o)
-        m = os.path.join(td, "m.c")
-        open(m, "w").write(f"""#include <stdio.h>
-long long pl_call_a({proto}); long long pl_call_b({proto});
-static unsigned long long s = 88172645463325252ULL;
-static unsigned long long nx(void) {{ s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s; }}
-static const long long B[] = {{0, 1, -1, 2, -2, 7, 10, 31, 32, 100, 127, -128, 255, 1000, 65535, 2147483647LL, -2147483648LL}};
-int main(void) {{ long long v[8] = {{0}};
-  for (long k = 0; k < {n}; k++) {{
-    for (int i = 0; i < {k}; i++) v[i] = k < 1000 ? B[(k / (i ? 17 * i : 1)) % 17]
-                                       : (long long)(nx() % (k % 2 ? 64 : 200000)) - (k % 3 ? 0 : 100000);
-    long long a = pl_call_a({args}); long long b = pl_call_b({args});
-    if (a != b) {{ printf("DIFF %ld %lld %lld{(' ' + fmt) if k else ''}\\n", k, a, b{pv}); return 0; }}
-  }}
-  printf("SAME %d\\n", {n}); return 0; }}
-""")
-        exe = os.path.join(td, "x")
-        if _run([CLANG, "-O0", "-w", "-no-pie", m, *objs, *extra, *flags, "-lm", "-o", exe]).returncode:
-            return None
-        try:
-            out = sandbox.run([exe], capture_output=True, text=True, timeout=60)
-        except subprocess.SubprocessError:
-            return None
-    w = (out.stdout.strip().splitlines() or [""])[-1].split()
-    if out.returncode == 0 and w[:1] == ["DIFF"]:
-        return "diff", int(w[1]), dict(zip(sig[2], map(int, w[4:]))), w[2], w[3]
-    if out.returncode == 0 and w[:1] == ["SAME"]:
-        return "same", int(w[1])
-    return None
-
-
 def check(old, new, func, flags=(), extra=(), unroll=8, timeout=120):
     import time
     t0 = time.time()
@@ -310,6 +249,7 @@ def _check(old, new, func, flags, extra, unroll, timeout):
                 return AliveResult(func, "inconclusive", note="Alive2 reports equivalence, not used: " + "; ".join(block),
                                    assumptions=assume)
             if loops:
+                from .differential import differential
                 d = differential(old, new, func, flags, extra)
                 if d and d[0] == "diff":
                     _, k, args, a, b = d
