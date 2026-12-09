@@ -2,8 +2,19 @@
 
 [![tests](https://github.com/proofline-verify/proofline/actions/workflows/tests.yml/badge.svg)](https://github.com/proofline-verify/proofline/actions/workflows/tests.yml) ![license](https://img.shields.io/badge/license-Apache--2.0-blue)
 
-For every C function changed between two git revisions, Proofline proves that the new version behaves the same as
-the old one, or reports an input on which they differ. Every reported difference has been confirmed by compiling and
+> **Notice (2026-12-09): soundness claims withdrawn pending remediation.** An independent technical review reproduced
+> defects in this checker and the verified-c grader built on it. Wrong candidates were graded `proven` (reward 1, strict mode included) when the candidate's
+> behaviour depends on compiler-identifying macros (CBMC preprocesses with gcc, native runs use clang) or adds signed
+> overflow on a rare input (the proof models wrap-around arithmetic). `bounded` paid reward 1 in default mode for wrong
+> candidates whose difference lies beyond the loop bound, under pointer aliasing, or for overlapping buffers. The
+> published false-accept figures (including "0% non-equivalent among accepts") were measured with ground truth built
+> from our own tools and random testing, which share these blind spots; they are **not** evidence that the grader
+> accepts no wrong programs and should not be cited as such. Until fixes are independently re-reviewed: treat
+> `proven` as "no difference found by the backends under their stated semantics", do not use `bounded` as a pass,
+> and do not rely on this tool as a sound equivalence checker. Details and fixes will be published here.
+
+For every C function changed between two git revisions, Proofline tries to prove that the new version behaves the same
+as the old one, or reports an input on which they differ. Every reported difference has been confirmed by compiling and
 running both versions on that input.
 
 ## Example (real repository)
@@ -65,7 +76,7 @@ The report goes to the job summary and, with `pull-requests: write`, to a PR com
 ## What the verdicts mean
 | Verdict | Meaning |
 |---|---|
-| `proven` | same outputs (return value, memory behind pointer parameters, globals) for every input; no bound involved |
+| `proven` | the backends found no difference in outputs (return value, memory behind pointer parameters, globals) for any input, under their stated semantics and assumptions (see the notice above: currently not a guarantee) |
 | `bounded` | same outputs within the listed bounds only (loop unwind depth, pointer inputs as small buffers) |
 | `different` | an input on which the outputs differ, confirmed by compiling and running both versions |
 | `inconclusive` | no proof and no confirmed difference (timeout, vacuous within the bounds, or a solver result that did not reproduce natively) |
@@ -136,7 +147,7 @@ used when a visible global is initialised differently in the two versions or a d
 
 | Verdict | Meaning |
 |---|---|
-| `proven` | same outputs for every input; no bound involved |
+| `proven` | no difference for any input under the backends' stated semantics and assumptions (see the notice above: currently not a guarantee) |
 | `bounded` | same outputs within stated bounds only (loop unwind depth, pointer inputs as buffers of 4 elements); the bounds are listed |
 | `different` | a counterexample that was confirmed by compiling and running both versions |
 | `inconclusive` | no proof and no confirmed counterexample (timeout, or a solver counterexample that did not reproduce natively) |

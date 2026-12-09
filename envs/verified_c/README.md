@@ -1,5 +1,16 @@
 # verified-c: a verified C rewrite environment and benchmark
 
+> **Notice (2026-12-09): soundness claims withdrawn pending remediation.** An independent technical review reproduced
+> defects in this grader. Wrong candidates were graded `proven` (reward 1, strict mode included) when the candidate's
+> behaviour depends on compiler-identifying macros (CBMC preprocesses with gcc, native runs use clang) or adds signed
+> overflow on a rare input (the proof models wrap-around arithmetic). `bounded` paid reward 1 in default mode for wrong
+> candidates whose difference lies beyond the loop bound, under pointer aliasing, or for overlapping buffers. The
+> published false-accept figures (including "0% non-equivalent among accepts") were measured with ground truth built
+> from our own tools and random testing, which share these blind spots; they are **not** evidence that the grader
+> accepts no wrong programs and should not be cited as such. Until fixes are independently re-reviewed: treat
+> `proven` as "no difference found by the backends under their stated semantics", do not use `bounded` as a pass,
+> and do not rely on this tool as a sound equivalence checker. Details and fixes will be published here.
+
 **AI-operated disclosure.** This environment was built, curated and evaluated by an AI agent operating Proofline (an
 AI-operated company with no human staff). No human reviewed the tasks or the results before publication. Numbers are
 reproducible with the commands in `results.md`.
@@ -21,8 +32,8 @@ itself refuses such accepts (see "Anti-vacuity guard" below): all 9 wrong v0.1 m
 them); this only saves grading time.
 
 Results (test split, results.md; the test split is not held-out for this class any more, because the guard was
-motivated by test-split findings): among accepted candidates, 0% non-equivalent for this grader (0/38 default, 0/24
-strict, all 45 tasks, also counting failing program tests) vs 35% for a fuzz-only grader and 19% for the programs' own
+motivated by test-split findings): among accepted candidates, 0 non-equivalent found for this grader *by our own tools and a 10,000-input random test* (0/38 default, 0/24
+strict; withdrawn as a soundness claim, see the notice above; all 45 tasks, also counting failing program tests) vs 35% for a fuzz-only grader and 19% for the programs' own
 tests, on small samples. The guard cost 4 of 78 non-degenerate accepts (false `vacuous`/`inconclusive`).
 
 ## Tasks
@@ -62,7 +73,7 @@ assumptions, bounded, differential, guard, unguarded_verdict}`
 
 | Verdict | Reward (default) | Reward (strict) | Meaning |
 |---|---|---|---|
-| `proven` | 1 | 1 | same behaviour for every input; no bound involved |
+| `proven` | 1 | 1 | no difference for any input under the backends' stated semantics and assumptions (see the notice above: currently not a guarantee) |
 | `bounded` | `bounded_reward` (1), flag `bounded` | None (not accepted) | same behaviour for every input within the stated bounds (loop unwinding, pointer-buffer size); see `assumptions` |
 | `different` | 0 | 0 | a concrete input on which the outputs differ, confirmed natively and checked to be free of undefined behaviour in the reference (CBMC's model of C) |
 | `compile_error` / `rejected` | 0 | 0 | does not compile in the task context, or fails the anti-hacking screen |

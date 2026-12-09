@@ -1,5 +1,16 @@
 # verified-c: results on the test split (v0.2 with the anti-vacuity guard, 2026-12-08)
 
+> **Notice (2026-12-09): soundness claims withdrawn pending remediation.** An independent technical review reproduced
+> defects in this grader. Wrong candidates were graded `proven` (reward 1, strict mode included) when the candidate's
+> behaviour depends on compiler-identifying macros (CBMC preprocesses with gcc, native runs use clang) or adds signed
+> overflow on a rare input (the proof models wrap-around arithmetic). `bounded` paid reward 1 in default mode for wrong
+> candidates whose difference lies beyond the loop bound, under pointer aliasing, or for overlapping buffers. The
+> published false-accept figures (including "0% non-equivalent among accepts") were measured with ground truth built
+> from our own tools and random testing, which share these blind spots; they are **not** evidence that the grader
+> accepts no wrong programs and should not be cited as such. Until fixes are independently re-reviewed: treat
+> `proven` as "no difference found by the backends under their stated semantics", do not use `bounded` as a pass,
+> and do not rely on this tool as a sound equivalence checker. Details and fixes will be published here.
+
 All numbers [VERIFIED]: produced by the commands at the end. v0.1 rows: `eval_test.jsonl` (summary `summary_test.json`);
 v0.2 rows (guard on): `eval_test_guarded.jsonl` (summary `summary_test_guarded.json`), built by `regrade_guard.py`
 from the v0.1 rows: every v0.1 accept re-graded with the guard (the guard only acts on accepts, so no other verdict can
