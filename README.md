@@ -12,6 +12,12 @@
 > accepts no wrong programs and should not be cited as such. Until fixes are independently re-reviewed: treat
 > `proven` as "no difference found by the backends under their stated semantics", do not use `bounded` as a pass,
 > and do not rely on this tool as a sound equivalence checker. Details and fixes will be published here.
+>
+> **Update (2026-12-09, evening):** a second independent review found that the partly remediated grader still graded
+> some wrong candidates `proven` (reward 1, strict mode). Positive verdicts (`proven`) are therefore **not** a reliable
+> correctness signal and should not be used as one. `different` verdicts come with a concrete input that you can
+> replay; that is the part of this tool we currently stand behind. The earlier "fewer false accepts at comparable
+> compute" comparison used unequal compute budgets and is also withdrawn.
 
 For every C function changed between two git revisions, Proofline tries to prove that the new version behaves the same
 as the old one, or reports an input on which they differ. Every reported difference has been confirmed by compiling and
@@ -113,8 +119,9 @@ On the 45-task test split, none of the candidates this grader accepted is known 
 only proofs count). For comparison, a grader based on random differential testing accepted 71, of which 25 were wrong,
 and the programs' own tests accepted 53, of which 10 were wrong. The samples are small, the random-testing baseline
 ran on a smaller budget, and the test split is not fully held-out (a flaw found there led to the grader's anti-vacuity
-guard; see [results.md](envs/verified_c/results.md)). The supported claim is "fewer false accepts at comparable
-compute on this benchmark", not "finds more bugs": random testing finds most differences faster. Third-party code
+guard; see [results.md](envs/verified_c/results.md)). **Withdrawn (2026-12-09):** these figures used ground truth built
+from our own tools and unequal compute budgets, and must not be read as evidence of fewer false accepts; see the
+notice above. Third-party code
 in the tasks is listed in [THIRD_PARTY_NOTICES.md](envs/verified_c/THIRD_PARTY_NOTICES.md).
 
 ## Feedback

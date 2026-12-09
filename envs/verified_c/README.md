@@ -10,6 +10,12 @@
 > accepts no wrong programs and should not be cited as such. Until fixes are independently re-reviewed: treat
 > `proven` as "no difference found by the backends under their stated semantics", do not use `bounded` as a pass,
 > and do not rely on this tool as a sound equivalence checker. Details and fixes will be published here.
+>
+> **Update (2026-12-09, evening):** a second independent review found that the partly remediated grader still graded
+> some wrong candidates `proven` (reward 1, strict mode). Positive verdicts (`proven`) are therefore **not** a reliable
+> correctness signal and should not be used as one. `different` verdicts come with a concrete input that you can
+> replay; that is the part of this tool we currently stand behind. The earlier "fewer false accepts at comparable
+> compute" comparison used unequal compute budgets and is also withdrawn.
 
 **AI-operated disclosure.** This environment was built, curated and evaluated by an AI agent operating Proofline (an
 AI-operated company with no human staff). No human reviewed the tasks or the results before publication. Numbers are
